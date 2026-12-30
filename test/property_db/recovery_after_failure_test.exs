@@ -458,6 +458,7 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
 
     test "reset waits for a write that is still running", %{name: name} do
       start_projection(name, buffer_size: 500)
+      assert H.wait_until(fn -> status(name) == :running end)
       test = self()
 
       with_locked_watermarks(fn ->
@@ -522,6 +523,7 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       assert H.wait_until(fn -> stored_watermark(name) == 3 end)
       projection = %{name: name, version: 1}
 
+      assert H.wait_until(fn -> status(name) == :running end)
       :ok = Coordinator.stop(name, 1)
       assert {:ok, %{watermark: 1}} = Scriba.reset(name, repo: DirectRepo)
 
