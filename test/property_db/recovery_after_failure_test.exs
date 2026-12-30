@@ -472,6 +472,71 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
     end
   end
 
+  describe "a subscription process that dies" do
+    test "is replaced, and later events are applied", %{name: name} do
+      start_projection(name)
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+
+      Process.exit(BufferedEventStore.subscription_process(App, name), :kill)
+      append(name, "s", 4..6)
+      assert settled(name, 6) == every_event_once(6)
+    end
+
+    # The commit goes on while the new producer already sends the same events.
+    for {count, batch_size} <- [{1, 1}, {4, 4}, {12, 50}] do
+      test "during a commit applies nothing twice (#{count} events, batch size #{batch_size})",
+           %{name: name} do
+        count = unquote(count)
+        test = self()
+
+        arm(name, 1, fn ->
+          send(test, :committing)
+          Process.sleep(1_800)
+        end)
+
+        start_projection(name, batch_size: unquote(batch_size), parallelism: 3)
+        for n <- 1..count, do: append(name, "s#{rem(n, 3)}", n..n)
+        assert_receive :committing, 5_000
+        Process.exit(BufferedEventStore.subscription_process(App, name), :kill)
+
+        assert settled(name, count) == every_event_once(count)
+      end
+    end
+
+    test "again and again reaches no restart budget", %{name: name} do
+      start_projection(name)
+      assert H.wait_until(fn -> status(name) == :running end)
+      pipeline = GenServer.whereis(pipeline(name))
+
+      for _ <- 1..8 do
+        producer = producer(name)
+        Process.exit(BufferedEventStore.subscription_process(App, name), :kill)
+        assert H.wait_until(fn -> producer(name) not in [nil, producer] end)
+        assert H.wait_until(fn -> subscribed?(name) end)
+      end
+
+      assert GenServer.whereis(pipeline(name)) == pipeline
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+    end
+  end
+
+  test "an event store that is gone for a while costs no Pipeline", %{name: name} do
+    start_projection(name)
+    append(name, "s", 1..3)
+    assert settled(name, 3) == every_event_once(3)
+    pipeline = GenServer.whereis(pipeline(name))
+
+    :ok = stop_supervised(App)
+    Process.sleep(4_000)
+    start_supervised!(App)
+
+    # The store kept nothing, so the subscription is all there is to see.
+    assert H.wait_until(fn -> BufferedEventStore.subscribed?(App, name) end)
+    assert GenServer.whereis(pipeline(name)) == pipeline
+  end
+
   test "a message that did not come from the source is not handled, and halts the projection",
        %{name: name} do
     Process.register(self(), Recording)
@@ -728,6 +793,11 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   end
 
   defp producer(name), do: Scriba.Projection.Pipeline.get_producer_pid(name, 1)
+
+  defp subscribed?(name) do
+    [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, "Producer_0"})
+    :sys.get_state(pid).state.module_state.subscribed
+  end
 
   # In the commit, so that the batch fails right after the process died.
   defp kills_processor_and_fails(name) do

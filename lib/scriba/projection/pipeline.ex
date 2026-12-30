@@ -482,12 +482,30 @@ defmodule Scriba.Projection.Pipeline do
   end
 
   defp commit_live(messages, ctx) do
-    result = commit_batch(messages, ctx)
+    result = messages |> Enum.map(&skip_committed(&1, ctx)) |> commit_batch(ctx)
 
     if Enum.all?(result, &(&1.status == :ok)),
       do: Delivery.resolve(messages, ctx.projection.name, ctx.projection.version)
 
     result
+  end
+
+  # Whether an event has been committed is asked before its handler runs, and
+  # once more here. A producer whose subscription died can be replaced while a
+  # commit is still running, and its replacement sends the same events again:
+  # they are handled before that commit ends, and would be applied a second time
+  # by this one. Batches run one at a time, so by now it has ended.
+  #
+  # The cache is enough, because that commit ran on this node.
+  defp skip_committed(%Message{data: %{handler_result: :skip}} = message, _ctx), do: message
+
+  defp skip_committed(%Message{data: %{event: event} = data} = message, ctx) do
+    if already_committed?(event, %{ctx | repo: nil}) do
+      emit_skipped(ctx, event, :dedup)
+      Message.put_data(message, %{data | handler_result: :skip})
+    else
+      message
+    end
   end
 
   # Broadway catches whatever handle_message/3 or handle_batch/4 raises, throws

@@ -14,7 +14,9 @@ defmodule Scriba.Test.BufferedEventStore do
     * an acknowledgement covers every earlier event, and counts only if it
       comes from the subscriber itself;
     * when the subscriber dies, the next one resumes after the last
-      acknowledged event.
+      acknowledged event;
+    * the subscription is a process of its own. When it dies, the subscriber is
+      told nothing: it has to monitor that process.
 
   Only the `:all` stream can be subscribed to, and only from `:origin`.
   Snapshots, stream reads and transient subscriptions are not implemented.
@@ -58,6 +60,21 @@ defmodule Scriba.Test.BufferedEventStore do
     application
     |> Module.concat(BufferedEventStore)
     |> GenServer.call({:checkpoint, subscription})
+  end
+
+  @doc "The process of a subscription. Killing it is what a dying subscription looks like."
+  @spec subscription_process(module(), String.t()) :: pid()
+  def subscription_process(application, subscription) do
+    application
+    |> Module.concat(BufferedEventStore)
+    |> GenServer.call({:process, subscription})
+  end
+
+  @spec subscribed?(module(), String.t()) :: boolean()
+  def subscribed?(application, subscription) do
+    application
+    |> Module.concat(BufferedEventStore)
+    |> GenServer.call({:subscribed?, subscription})
   end
 
   for {callback, arity} <- [
@@ -114,7 +131,18 @@ defmodule Scriba.Test.BufferedEventStore do
       previous ->
         acked = if previous, do: previous.acked, else: 0
 
+        # A process that does nothing but exist, and end with the store.
+        store = self()
+
+        process =
+          spawn(fn ->
+            monitor = Process.monitor(store)
+            receive do: ({:DOWN, ^monitor, _, _, _} -> :ok)
+          end)
+
         subscription = %{
+          process: process,
+          process_monitor: Process.monitor(process),
           subscriber: subscriber,
           monitor: Process.monitor(subscriber),
           buffer_size: buffer_size,
@@ -122,19 +150,29 @@ defmodule Scriba.Test.BufferedEventStore do
           sent: acked
         }
 
-        send(subscriber, {:subscribed, name})
-        {:reply, {:ok, name}, deliver_all(put_in(state.subscriptions[name], subscription))}
+        if previous, do: Process.exit(previous.process, :kill)
+        send(subscriber, {:subscribed, process})
+        {:reply, {:ok, process}, deliver_all(put_in(state.subscriptions[name], subscription))}
     end
   end
 
-  def handle_call({:ack, name, caller, number}, _from, state) do
-    case state.subscriptions[name] do
-      %{subscriber: ^caller, acked: acked, sent: sent} when number > acked and number <= sent ->
+  def handle_call({:ack, process, caller, number}, _from, state) do
+    case Enum.find(state.subscriptions, fn {_, sub} -> sub.process == process end) do
+      {name, %{subscriber: ^caller, acked: acked, sent: sent}}
+      when number > acked and number <= sent ->
         {:reply, :ok, deliver_all(put_in(state.subscriptions[name].acked, number))}
 
       _ ->
         {:reply, :ok, state}
     end
+  end
+
+  def handle_call({:subscribed?, name}, _from, state) do
+    {:reply, match?(%{subscriber: pid} when is_pid(pid), state.subscriptions[name]), state}
+  end
+
+  def handle_call({:process, name}, _from, state) do
+    {:reply, state.subscriptions[name].process, state}
   end
 
   def handle_call({:checkpoint, name}, _from, state) do
@@ -144,9 +182,10 @@ defmodule Scriba.Test.BufferedEventStore do
   @impl GenServer
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     subscriptions =
-      Map.new(state.subscriptions, fn
-        {name, %{monitor: ^monitor} = subscription} -> {name, %{subscription | subscriber: nil}}
-        other -> other
+      Map.new(state.subscriptions, fn {name, subscription} ->
+        if monitor in [subscription.monitor, subscription.process_monitor],
+          do: {name, %{subscription | subscriber: nil}},
+          else: {name, subscription}
       end)
 
     {:noreply, %{state | subscriptions: subscriptions}}

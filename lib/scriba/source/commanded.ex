@@ -169,6 +169,9 @@ defmodule Scriba.Source.Commanded do
       :projection,
       # The live subscription, once acquired. nil while standing by.
       subscription: nil,
+      # The monitor of its process, and when it was acquired.
+      subscription_monitor: nil,
+      subscribed_at: nil,
       # Attempts made since the last successful subscribe; drives the retry
       # curve and resets on success.
       subscribe_attempt: 0,
@@ -327,6 +330,12 @@ defmodule Scriba.Source.Commanded do
       state.start_from,
       state.subscribe_opts
     ])
+  catch
+    # The event store is not running, or did not answer. The replacement of
+    # this process tries again at once, so the pause is here.
+    kind, reason ->
+      Process.sleep(@recovery_interval_ms)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   # Three phases, because two different failures share this path and they
@@ -400,7 +409,14 @@ defmodule Scriba.Source.Commanded do
           %{subscription: state.subscription_name}
         )
 
-        {:noreply, [], %{state | subscription: subscription, subscribe_attempt: 0}}
+        {:noreply, [],
+         %{
+           state
+           | subscription: subscription,
+             subscription_monitor: monitor_subscription(subscription),
+             subscribed_at: System.monotonic_time(:millisecond),
+             subscribe_attempt: 0
+         }}
 
       {:error, :subscription_already_exists} ->
         attempt = state.subscribe_attempt + 1
@@ -424,9 +440,11 @@ defmodule Scriba.Source.Commanded do
         {:noreply, [], %{state | subscribe_attempt: attempt}}
 
       {:error, reason} ->
-        # Anything else is configuration, not contention: an application that
-        # is not running, a store that is not reachable. Retrying forever
-        # would hide it.
+        # Anything else is not contention: an application that is not running,
+        # a store that is not reachable. Waiting quietly would hide it. Raised
+        # after a pause, because the replacement tries again at once.
+        Process.sleep(@recovery_interval_ms)
+
         raise """
         Scriba could not subscribe to #{inspect(state.subscription_name)} on \
         #{inspect(state.application)}: #{inspect(reason)}
@@ -441,6 +459,33 @@ defmodule Scriba.Source.Commanded do
   end
 
   def handle_info({:subscribed, _other}, state), do: {:noreply, [], state}
+
+  # The event store runs a subscription in a process of its own, and tells the
+  # subscriber nothing when that dies. Without it no event arrives any more, so
+  # this process ends too, and its replacement subscribes again from what was
+  # last acknowledged.
+  #
+  # The delivery ends first. Nothing more of it is committed, except by a commit
+  # that is already running; see Scriba.Projection.Pipeline.
+  def handle_info({:DOWN, monitor, :process, _, reason}, %{subscription_monitor: monitor} = state) do
+    Logger.warning(
+      "Scriba lost subscription #{inspect(state.subscription_name)}: its process in the event " <>
+        "store died (#{inspect(reason)}). Subscribing again."
+    )
+
+    with %{name: name, version: version} <- state.projection, do: Delivery.fail(name, version)
+
+    # Not more often than once a second, however often the subscription dies.
+    # Broadway gives up on a producer that dies three times within one.
+    age = System.monotonic_time(:millisecond) - state.subscribed_at
+    Process.send_after(self(), {:subscription_lost, reason}, max(@recovery_interval_ms - age, 0))
+
+    {:noreply, [], %{state | subscribed: false, subscription_monitor: nil}}
+  end
+
+  def handle_info({:subscription_lost, reason}, state) do
+    {:stop, {:subscription_lost, reason}, state}
+  end
 
   # A batch failed to commit downstream. ack/3 (running in a Broadway batch
   # processor) refused to acknowledge it and signalled us. Raising here kills
@@ -641,6 +686,11 @@ defmodule Scriba.Source.Commanded do
   def reaction_time, do: 5_000
 
   ## Internals
+
+  # The in-memory adapter of Commanded has no such process and returns the
+  # subscriber itself.
+  defp monitor_subscription(pid) when is_pid(pid) and pid != self(), do: Process.monitor(pid)
+  defp monitor_subscription(_), do: nil
 
   defp delivery_failed?(%{projection: nil}), do: false
 

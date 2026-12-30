@@ -61,6 +61,7 @@ real database. `mix test` in this directory runs them:
 |---|---|
 | `ack_loss_test.exs` | An event still in its handler survives a crash that acknowledged later events. Fails on 0.1.2, passes since 0.1.3. |
 | `commit_order_after_failure_test.exs` | One failed commit with `buffer_size: 500` loses no event that was in flight behind it. Fails on 0.2.2. |
+| `subscription_loss_test.exs` | A projection whose subscription process dies in the event store subscribes again by itself. Fails on 0.2.2. |
 | `standby_test.exs` | A projection that cannot get its subscription stands by and takes over when the holder dies. |
 | `watermark_test.exs` | A caught-up projection's watermark equals the last position, and never runs ahead of the read model. |
 | `multi_node_contention_test.exs` | A projection that loses the subscription race does not damage the one that has it. |
