@@ -72,7 +72,8 @@ case Application.get_env(:scriba, Scriba.Test.Repo) do
         [
           {1, Scriba.Test.Migrations.CreateScribaTables},
           {2, Scriba.Test.Migrations.CreateTestReadModels},
-          {3, Scriba.Test.Migrations.CreateScribaWatermarks}
+          {3, Scriba.Test.Migrations.CreateScribaWatermarks},
+          {4, Scriba.Test.Migrations.CreateTestAppliedEvents}
         ],
         :up,
         all: true

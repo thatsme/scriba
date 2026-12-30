@@ -13,8 +13,14 @@ defmodule Mix.Tasks.Bench.Throughput do
   Method: append N events to a real EventStore, truncate the read model and
   Scriba's cursor tables, then start the projection from `:origin` under a
   subscription name never used before, and time how long every event takes
-  to reach the read model. Each run subscribes fresh, so runs are
-  independent and repeatable.
+  to be committed. Each run subscribes fresh, so runs are independent and
+  repeatable.
+
+  The clock stops in the telemetry handler of the batch that completes the
+  count, in the process that committed it, so the time is not rounded to a
+  polling interval and nothing queries the read model during the run. The
+  rows are counted once afterwards; a run in which they do not match is
+  reported as such.
 
   Source options can be passed through to the subscription, which is what
   makes before/after comparisons possible:
@@ -61,7 +67,10 @@ defmodule Mix.Tasks.Bench.Throughput do
 
     reset_read_side()
 
-    subscription = "bench-#{System.unique_integer([:positive])}"
+    # Random, because the store remembers names and `System.unique_integer/1`
+    # repeats between runs of the VM. A name used before is already at the end
+    # of the history, and the run would wait for events that never come.
+    subscription = "bench-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
     source =
       {Scriba.Source.Commanded,
@@ -79,12 +88,14 @@ defmodule Mix.Tasks.Bench.Throughput do
       source opts:  #{inspect(source_opts)}
     """)
 
-    started = System.monotonic_time(:millisecond)
+    committed = watch_commits(total)
+    started = System.monotonic_time()
     {:ok, _pid} = Scriba.start_projection(ScribaBench.Projection, source: source)
 
-    case await_rows(total, started, timeout_ms) do
+    case await_commits(total, committed, started, timeout_ms) do
       {:ok, elapsed_ms} ->
         report(total, elapsed_ms)
+        check_rows(total)
 
       {:timeout, rows, elapsed_ms} ->
         IO.puts("""
@@ -162,32 +173,62 @@ defmodule Mix.Tasks.Bench.Throughput do
     )
   end
 
-  defp await_rows(total, started, timeout_ms) do
-    rows = Repo.aggregate(ReadModel, :count)
-    elapsed = System.monotonic_time(:millisecond) - started
+  # Sends `{:all_committed, monotonic_time}` once `total` events are committed.
+  # Returns the counter, for progress and for a run that times out.
+  defp watch_commits(total) do
+    committed = :counters.new(1, [])
 
-    cond do
-      rows >= total -> {:ok, elapsed}
-      elapsed > timeout_ms -> {:timeout, rows, elapsed}
-      true -> poll_again(total, started, timeout_ms, rows, elapsed)
+    :telemetry.attach(
+      __MODULE__,
+      [:scriba, :projection, :batch, :stop],
+      &__MODULE__.count_batch/4,
+      %{committed: committed, total: total, runner: self()}
+    )
+
+    committed
+  end
+
+  @doc false
+  # The projection commits one batch at a time, so add and get cannot
+  # interleave with another batch.
+  def count_batch(_event, %{batch_size: size}, _metadata, config) do
+    now = System.monotonic_time()
+    before = :counters.get(config.committed, 1)
+    :counters.add(config.committed, 1, size)
+
+    if before < config.total and before + size >= config.total,
+      do: send(config.runner, {:all_committed, now})
+  end
+
+  defp await_commits(total, committed, started, timeout_ms) do
+    receive do
+      {:all_committed, finished} ->
+        {:ok, System.convert_time_unit(finished - started, :native, :microsecond) / 1000}
+    after
+      5_000 ->
+        # A progress line, so that a slow run is visibly alive.
+        rows = :counters.get(committed, 1)
+        elapsed = System.monotonic_time() - started
+        elapsed_ms = System.convert_time_unit(elapsed, :native, :millisecond)
+
+        if elapsed_ms > timeout_ms do
+          {:timeout, rows, elapsed_ms}
+        else
+          IO.puts("  #{rows}/#{total} projected (#{rate(rows, elapsed_ms)} ev/s)")
+          await_commits(total, committed, started, timeout_ms)
+        end
     end
   end
 
-  defp poll_again(total, started, timeout_ms, rows, elapsed) do
-    # Progress line every ~5s so a slow run is visibly alive rather than
-    # silently hung.
-    if rem(div(elapsed, 1000), 5) == 0 and rows > 0 do
-      IO.write("\r  #{rows}/#{total} projected (#{rate(rows, elapsed)} ev/s)   ")
-    end
-
-    Process.sleep(200)
-    await_rows(total, started, timeout_ms)
+  defp check_rows(total) do
+    rows = Repo.aggregate(ReadModel, :count)
+    if rows < total, do: IO.puts("WARNING: only #{rows} of #{total} rows in the read model.")
   end
 
   defp report(total, elapsed_ms) do
     IO.puts("""
 
-    #{total} events projected in #{elapsed_ms}ms
+    #{total} events projected in #{Float.round(elapsed_ms, 1)}ms
     Throughput: #{rate(total, elapsed_ms)} events/sec
 
     Reference points at this rate:
@@ -196,7 +237,7 @@ defmodule Mix.Tasks.Bench.Throughput do
     """)
   end
 
-  defp rate(_count, 0), do: "n/a"
+  defp rate(_count, elapsed_ms) when elapsed_ms == 0, do: "n/a"
   defp rate(count, elapsed_ms), do: Float.round(count * 1000 / elapsed_ms, 1)
 
   defp humanize(target, count, elapsed_ms) do

@@ -19,6 +19,10 @@ defmodule Scriba.Supervisor do
     # which dies deliberately on commit failure. See `Scriba.Circuit`.
     Scriba.Circuit.create_table()
 
+    # What the current delivery of each projection has resolved. Outlives the
+    # pipeline processes whose death it has to detect. See `Scriba.Delivery`.
+    Scriba.Delivery.create_table()
+
     children = [
       # Public addresses: coordinators, pipelines, per-projection supervisors.
       Scriba.Registry,

@@ -34,7 +34,7 @@ goes wrong."*
 - `Scriba.Source.Commanded` adapter, including standby subscribe (§13.1)
 - `Scriba.Target.Ecto` adapter with atomic position tracking
 - Partitioned worker pool with per-stream ordering (modular hash on `stream_id`)
-- Fifteen telemetry events (§6.3), including lag on a timer
+- Seventeen telemetry events (§6.3), including lag on a timer
 - Three tables and a versioned migrator (§8, `Scriba.Migrations`)
 - The contiguous watermark, and the lag derived from it (§8.5)
 - Dead-letter handling, and reading it back with `Scriba.dead_letters/2`
@@ -75,7 +75,9 @@ goes wrong."*
   0.1.2 the source forwards `:buffer_size`, `:concurrency_limit` and
   `:partition_by` to the event store subscription. That is pass-through to
   the adapter, not a knob Scriba implements, and it was added because the
-  adapter default bounds catch-up at roughly 10 events/sec.
+  adapter default bounds catch-up at roughly 10 events/sec. A buffer above
+  1 puts later events in flight behind one that may fail; §9.4 is what
+  keeps them from overtaking it.
 
 ---
 
@@ -89,7 +91,9 @@ violates one of these, the choice is wrong.
 2. **Per-stream ordering is preserved.** All events for a given
    `stream_id` route to the same worker via modular hashing, with the
    partition count fixed at projection start.
-   Within a worker, events are processed serially.
+   Within a worker, events are processed serially. An event that fails is
+   not overtaken: nothing sent after it is committed until it has been
+   delivered again (§9.4).
 3. **No clever metaprogramming.** The `__using__` macro generates a
    thin module. No DSL. No AST manipulation beyond what `defmacro`
    gives you naturally.
@@ -270,11 +274,12 @@ Scriba.Application
                 └── Scriba.Projection.Pipeline (Broadway)
 ```
 
-The top-level supervisor also creates two shared ETS tables before
-starting any child: the position cache (§8.3) and `Scriba.Circuit`'s
+The top-level supervisor also creates three shared ETS tables before
+starting any child: the position cache (§8.3); `Scriba.Circuit`'s
 per-projection failure state, which must outlive a producer that dies
-deliberately on commit failure (§9). Both are owned by the supervisor
-process and live for the application's lifetime.
+deliberately on commit failure (§9); and `Scriba.Delivery`'s record of what
+has been resolved since the source last started over (§9.4). All are owned by
+the supervisor process and live for the application's lifetime.
 
 ### 6.1 Why these choices
 
@@ -311,7 +316,7 @@ so the public registry stays readable.
 
 ### 6.3 Telemetry event surface
 
-Fifteen events fire. `Scriba.Telemetry`'s moduledoc is the catalog users
+Seventeen events fire. `Scriba.Telemetry`'s moduledoc is the catalog users
 read; this table is the same surface, and changing one without the other is
 a release-gate failure (§14). Throughput has no event of its own — Broadway
 already emits the rate — and adding one here means amending §2 first.
@@ -332,7 +337,9 @@ already emits the rate — and adding one here means amending §2 first.
   | `[:scriba, :source, :subscribed]` | the source, on acquiring the subscription | `attempts` | `subscription` |
   | `[:scriba, :source, :batch, :failed]` | the source's acknowledger (a batch did not commit; nothing was acknowledged) | `count` | `subscription`, `reason` |
 | `[:scriba, :projection, :lag]` | `Scriba.Projection.Coordinator`, on a `send_after` timer (`:lag_interval`, default 5s, `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
-  | `[:scriba, :projection, :halted]` | `halt_batch/3`, from `handle_batch/4` — a structural failure, or a batch in which every attempted write failed on integrity grounds | `system_time` | `projection`, `reason`, `failure` (a SQLSTATE label, or `{:integrity_wipeout, n}` inspected) |
+  | `[:scriba, :projection, :halted]` | `handle_batch/4` — a structural failure, a batch in which every attempted write failed on integrity grounds, or a message that did not come from the source; `Scriba.Projection.Coordinator` — a pipeline process lost five times in a row, or a source that did not replay (§9.4) | `system_time` | `projection`, `reason`, `failure` (a SQLSTATE label, or a description of the cause) |
+| `[:scriba, :projection, :batch, :held_back]` | `handle_batch/4`, once per batch that holds events sent after a failure or arriving after a halt | `count` | `projection`, `reason` (`:replay` or `:halted`) |
+| `[:scriba, :projection, :pipeline_process_lost]` | `Scriba.Projection.Coordinator`, when a processor, the batcher or the batch processor died and no failure had been reported for that delivery | `system_time`, `restart_in_ms` | `projection`, `reason` (the exit reason) |
 
 Conventions:
 
@@ -352,7 +359,9 @@ Conventions:
 - Batch `:stop` is emitted only on the success branch (Multi committed).
   There is no batch-failure counterpart: failure is observable through
   `[:scriba, :source, :batch, :failed]` and `[:scriba, :projection, :halted]`,
-  which say different things (§9). `batch_size` counts messages Broadway
+  which say different things (§9). Events held back behind a failure are
+  not failures themselves: they emit `:held_back` and nothing else.
+  `batch_size` counts messages Broadway
   saw, including those whose handler returned `:skip` — they consumed
   pipeline capacity.
 - Two events come from outside the Pipeline and Coordinator:
@@ -387,10 +396,14 @@ Conventions:
   every attempted write in a batch failed on integrity grounds and
   `Scriba.Circuit` read that as a schema the handler no longer matches (§9).
   Neither replay nor dead-lettering resolves either. The Pipeline tree stays
-  alive but nothing in the halting batch is acknowledged, so nothing is lost;
+  alive but nothing in the halting batch is acknowledged and nothing after it
+  is committed, not even by a replacement Pipeline, so nothing is lost;
   work the per-event pass had already committed before reaching the offending
   event stands, and dedup filters it on redelivery. The state carries the
-  cause, which `Scriba.info/2` exposes as `:halt_reason`.
+  cause, which `Scriba.info/2` exposes as `:halt_reason`. Three further causes
+  lie outside the schema: a pipeline process lost five times in a row, a
+  source that did not replay, and a message that did not come from the source
+  (§9.4).
 
 ### 7.2 Transitions
 
@@ -406,6 +419,8 @@ Conventions:
 any           -- structural failure   --> :halted       (terminal; the
                                          halt cast is accepted from every
                                          state except :halted itself)
+:running      -- process lost x5      --> :halted       (also from :paused)
+:running      -- source did not replay --> :halted      (also from :paused)
 :halted       -- stop                 --> :stopped
 any           -- crash                --> (supervisor restarts to :initializing, then auto-:running)
 ```
@@ -461,6 +476,12 @@ Keep the Coordinator's state struct **small**:
   pipeline_ref: reference() | nil,
   started: boolean(),          # gates once-per-lifetime :started telemetry
   halt_reason: term() | nil,   # surfaced by Scriba.info/2 as :halt_reason
+  replay_grace: non_neg_integer(),
+                               # how long a source may take to replay (§9.4)
+  workers_of: pid() | nil,     # the Pipeline whose processes are watched
+  worker_refs: map(),          # their monitors (§7.4)
+  lost: {term(), reference() | nil} | nil,
+                               # why one died, and in which delivery
   ready_state: :running | :paused | :halted
                                # state a re-monitored Pipeline returns to;
                                # reset to :running once honoured (§7.2)
@@ -477,6 +498,16 @@ pipeline is a sibling under the projection's `rest_for_one`
 supervisor. The Coordinator monitors the pipeline pid via
 `Process.monitor/1` for observation only — restart is the supervisor's
 job, not the Coordinator's.
+
+It also monitors the processes that hold events between the producer and the
+commit: the processors, the batcher and the batch processor. Broadway replaces
+one that dies, but not the events it held, and the producer does not know they
+are gone. The Coordinator therefore stops the Pipeline, after a backoff, and
+its supervisor starts a new one, which makes the source send them again. The
+processes are found through `Broadway.topology/1`. A Pipeline in which their
+number is not `parallelism + 2` refuses to start, and no handler runs before
+all of them are monitored. The producer is not watched this way: it ends on
+purpose, and its end is a replay.
 
 ### 7.5 Periodic timers — `state_timeout` is the wrong primitive
 
@@ -784,10 +815,58 @@ operators can alert on it.
 
 ---
 
+### 9.4 What follows a failed event
+
+With more than one event in flight, later events of a stream can be on their
+way to the commit when an earlier one fails. If they commit, the cursor passes
+the failed event and dedup discards its redelivery, so it is lost without a
+trace. Two rules prevent that. Both rest on numbering: the producer stamps
+each event with the *delivery* it belongs to, which is everything one producer
+process sends, and with a number that counts the events of its partition.
+
+1. **Nothing may be missing.** The batch processor commits an event only if
+   the one numbered before it, in the same partition and delivery, was
+   resolved: committed, skipped or dead-lettered. An event that died with its
+   process leaves a gap nothing can cross.
+2. **A delivery that failed is finished.** After the first failure no event of
+   that delivery is handled or committed, of any stream. The next producer
+   opens a new delivery and starts from the last acknowledgement.
+
+Counting per partition rather than per stream keeps `Scriba.Delivery`'s record
+at one row per partition. It is stricter, never laxer, because a stream belongs
+to one partition. Both rules need batches to commit one at a time, so the
+batcher's concurrency is fixed at 1.
+
+Consequences:
+
+- One failure is one `[:scriba, :source, :batch, :failed]` event and one
+  backoff step, however many batches were in flight.
+- Only a batch that moved a cursor resets the backoff. After a replay the
+  first batches can be duplicates, which prove nothing.
+- Handlers are not called for events behind a failure, except for those a
+  processor received together with one that failed in its handler; Broadway
+  hands over up to ten at a time.
+- A halt is recorded beside the delivery and lasts until a new Coordinator
+  starts, so a replacement Pipeline commits nothing either.
+- A process lost with no failure before it takes a backoff step. The fifth loss
+  in a row, with no cursor moved in between, halts the projection with
+  `{:pipeline_process_lost, reason}`: an event whose handler kills its process
+  does so at every replay.
+- A source that does not start a new delivery (§13.1) leaves the projection
+  standing. Thirty seconds after the backoff it halts with
+  `{:source_did_not_replay, module}`.
+- A message without a number was not sent by the producer, for example one from
+  `Broadway.push_messages/2`. It is not committed, and the projection halts with
+  `{:unnumbered_message, details}`.
+
+What this does not cover is an event applied **twice**. The commit does not
+compare positions with the stored cursor, so a commit that is still running, or
+whose reply was lost, when its events are delivered again can be repeated.
+
 ## 10. Property tests
 
-P1, PD2 and PD3 are `StreamData` properties; the §10.4 tests are plain
-ExUnit cases. P1 needs no database; everything in `test/property_db/` does,
+P1, PD2, PD3 and the two properties of §10.5 are `StreamData` properties; the
+§10.4 tests are plain ExUnit cases. P1 needs no database; everything in `test/property_db/` does,
 and is excluded when `SCRIBA_TEST_DB_*` is unset. `mix test.fast` excludes
 all of them.
 
@@ -843,14 +922,28 @@ the resume-after-restart guarantee.
   of them is ultimately SQL.
 
 `bench/test/` holds what needs a real *event store* rather than a real
-database: acknowledgement loss under a straggler, standby takeover, the
-watermark end to end, subscription contention, and the
-`broadway_dashboard` integration.
+database: acknowledgement loss under a straggler, one failed commit with
+hundreds of events in flight, standby takeover, the watermark end to end,
+subscription contention, and the `broadway_dashboard` integration.
 
-Effectively-once under injected crash schedules is **not** covered by a
-property test. The guarantee is enforced structurally — read-model primary
-key, Multi atomicity, PD2, PD3, and pipeline-side dedup — and the crash
-injection that would re-verify their composition is designed but deferred
+### 10.5 Failures with events in flight
+
+`test/property_db/commit_order_after_failure_test.exs` and
+`test/property_db/recovery_after_failure_test.exs`, 100 runs per property, real
+Postgres with commits that are not rolled back.
+
+`Scriba.Source.Commanded` runs against an in-memory event store that honours
+`:buffer_size` and resumes from the last acknowledgement. Up to three events
+fail once each, at random positions, over random buffer sizes, parallelism and
+batch sizes. In the first property the failures are transient. In the second
+they are of any kind: transient, integrity, structural, an exit in the handler
+or the commit, or a killed processor, batcher or batch processor. Assertion:
+every event is applied exactly once, or dead-lettered exactly once if its
+failure was an integrity failure. The database and the event store do not fail
+here, and the Coordinator is not killed.
+
+Effectively-once under crash schedules that also hit the Coordinator and the
+source is **not** covered by a property test. The design for one is deferred
 (`docs/post-v0.1.md`).
 
 ---
@@ -948,6 +1041,7 @@ scriba/
 │   │   ├── dead_letter.ex
 │   │   ├── failure.ex            # SQLSTATE → :transient | :integrity | :structural
 │   │   ├── circuit.ex            # per-projection failure state, outlives the producer
+│   │   ├── delivery.ex           # what is resolved of the current delivery (§9.4)
 │   │   ├── info.ex               # %Scriba.Info{} — what Scriba.info/2 returns
 │   │   ├── reset.ex              # clears cursors, watermark, optional dead letters
 │   │   ├── partitioner.ex        # modular hash over stream_id
@@ -966,6 +1060,8 @@ scriba/
         ├── pd2_position_consistency_test.exs
         ├── pd3_cursor_resume_test.exs
         ├── e3_fault_injection_test.exs
+        ├── commit_order_after_failure_test.exs
+        ├── recovery_after_failure_test.exs
         ├── multi_key_collision_test.exs
         ├── sandbox_harness_test.exs
         ├── watermark_test.exs
@@ -1020,6 +1116,21 @@ create empty placeholder files for future versions.
 }
 ```
 
+#### The duty after a failure
+
+When messages reach the source's acknowledger as failed, the source ends its
+producer. The producer that replaces it sends everything unacknowledged again,
+in order. Nothing the old one sends is committed any more (§9.4). The reason in
+the message's status says what is asked:
+
+- `{:scriba_replay, reason, delay_ms}` — wait that long, then start over.
+- `{:scriba_held_back, _}` — an event behind a failure. Nothing to do: the
+  replay has been asked for already.
+- `{:scriba_halt, _}` — the projection is halted. Do not start over.
+
+A source that breaks this duty stalls the projection, which then halts and
+names the source. It cannot make it lose events.
+
 #### Resume semantics on Pipeline restart
 
 When the Pipeline is restarted — `rest_for_one` recovery from a
@@ -1033,7 +1144,8 @@ process intact (§7.2).
 computes on init.** For the in-process Test source
 (`test/support/test_source.ex`), the resume point is the `:start_from`
 opt, which defaults to `0` — i.e. replay-from-zero on every Pipeline
-restart unless the caller explicitly passes a cursor.
+restart unless the caller explicitly passes a cursor. When only its producer
+is replaced, after a failure, it continues from what was acknowledged.
 
 For production sources, the resume point should come from the source's
 own server-side subscription state, not from Scriba:
@@ -1078,9 +1190,10 @@ The two layers compose deliberately:
 1. **Adapter-level resume** minimizes redelivery cost — server-side
    subscriptions mean only events past the cursor are sent over the
    wire.
-2. **Pipeline-side dedup** is the correctness guarantee — even a
-   buggy or naive adapter that replays from zero on every restart
-   cannot violate exactly-once at the read model.
+2. **Pipeline-side dedup** absorbs what is delivered again — an adapter
+   that replays from zero on every restart does not duplicate events whose
+   commit had finished and been seen. One still running at that moment is
+   not covered (§9.4).
 
 PD3 (real-Postgres property test, 100 iterations) verifies adapter-level
 resume end-to-end against the Test source's `:start_from` filter.

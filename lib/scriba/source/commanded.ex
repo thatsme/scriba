@@ -48,7 +48,10 @@ defmodule Scriba.Source.Commanded do
 
   ## Acknowledgement watermark
 
-  Two properties of this producer make a larger buffer safe.
+  Two properties of this producer keep acknowledgements correct with a larger
+  buffer. They say nothing about events that fail while others are in flight;
+  that is the pipeline's part, described in `Scriba.Source` under "The duty
+  after a failure". It is missing up to and including 0.2.2.
 
   Acknowledgement is issued **by this process**, not by the Broadway batch
   processor that committed the batch. An event store may resolve the acking
@@ -529,7 +532,18 @@ defmodule Scriba.Source.Commanded do
   # try/catch and merely logs (Broadway.Topology.BatchProcessorStage). The
   # producer holds the event store subscription, so it is the producer that
   # has to die for the checkpoint to rewind. Hence the signal.
+  #
+  # Events held back behind an earlier failure are not failures. Whoever failed
+  # first has already asked for the replay, or the projection is halted and
+  # there is none to ask for.
   def ack(ack_ref, _successful, failed) do
+    case Enum.reject(failed, &match?(%{status: {:failed, {:scriba_held_back, _}}}, &1)) do
+      [] -> :ok
+      failed -> refuse(ack_ref, failed)
+    end
+  end
+
+  defp refuse(ack_ref, failed) do
     %{subscription: sub, producer: producer} = ack_ref
 
     reason = failure_reason(failed)
@@ -543,9 +557,11 @@ defmodule Scriba.Source.Commanded do
     # A halt is not a replay. The Pipeline classified this failure as
     # structural — schema or permissions do not match the code — so restarting
     # to replay would loop against a condition no restart can change. Stay
-    # stopped instead: nothing is acknowledged, so no event is lost, and the
-    # halt has already been logged and emitted as telemetry. Recovery is a
-    # deploy plus a restart, by a human.
+    # stopped instead. That nothing is acknowledged does not by itself keep the
+    # events safe: later ones are in flight, and a commit of theirs would move
+    # the cursor past these. The Pipeline commits nothing more after a halt,
+    # which is what makes them come back. The halt has already been logged and
+    # emitted as telemetry. Recovery is a deploy plus a restart, by a human.
     #
     # Producer may be absent when a message was built outside a running
     # pipeline (unit tests constructing messages via to_message/2).

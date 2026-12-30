@@ -3,7 +3,7 @@ defmodule Scriba.Circuit do
   Per-projection failure state that has to outlive the producer.
 
   The source's producer dies on purpose to rewind its subscription, so it
-  cannot remember anything across a commit failure. Two decisions need memory
+  cannot remember anything across a commit failure. Three decisions need memory
   it does not have:
 
     * **How long to wait before dying again.** Without a delay the transient
@@ -13,6 +13,9 @@ defmodule Scriba.Circuit do
 
     * **Whether repeated single-event integrity failures are one bad row or a
       systemic mismatch.** See `record_wipeout/3`.
+
+    * **Whether a pipeline process that keeps dying is bad luck or an event
+      that kills it every time.** See `record_loss/2`.
 
   State lives in one shared ETS table for the whole BEAM, keyed by
   `{name, version}`, following `Scriba.Position`'s model: created once at
@@ -31,6 +34,9 @@ defmodule Scriba.Circuit do
   # genuinely bad row, so it dead-letters. If it keeps happening with nothing
   # ever committing, it is not one bad row.
   @wipeout_threshold 3
+
+  # An event that kills the process handling it does so again at every replay.
+  @loss_threshold 5
 
   @doc false
   @spec create_table() :: :ok
@@ -51,8 +57,44 @@ defmodule Scriba.Circuit do
   """
   @spec record_transient(String.t(), pos_integer()) :: non_neg_integer()
   def record_transient(name, version) do
-    n = bump(name, version, :transient)
-    Enum.at(@backoff, n - 1, @max_backoff)
+    name |> bump(version, :transient) |> delay()
+  end
+
+  @doc "The delay `record_transient/2` last returned, or 0 after a reset."
+  @spec current_delay(String.t(), pos_integer()) :: non_neg_integer()
+  def current_delay(name, version) do
+    if :ets.whereis(@table) == :undefined do
+      0
+    else
+      @table
+      |> :ets.lookup_element({name, version}, 2, %{})
+      |> Map.get(:transient, 0)
+      |> delay()
+    end
+  end
+
+  defp delay(0), do: 0
+  defp delay(n), do: Enum.at(@backoff, n - 1, @max_backoff)
+
+  @doc """
+  Records that a pipeline process died with events in it, and returns whether
+  the projection should halt: `:halt` at the #{@loss_threshold}th time without
+  a batch that moved a cursor in between.
+  """
+  @spec record_loss(String.t(), pos_integer()) :: :halt | :continue
+  def record_loss(name, version) do
+    key = {:lost, name, version}
+
+    if :ets.update_counter(@table, key, 1, {key, 0}) >= @loss_threshold,
+      do: :halt,
+      else: :continue
+  end
+
+  @doc "Forgets the losses. A projection that is started again starts from none."
+  @spec clear_losses(String.t(), pos_integer()) :: :ok
+  def clear_losses(name, version) do
+    if :ets.whereis(@table) != :undefined, do: :ets.delete(@table, {:lost, name, version})
+    :ok
   end
 
   @doc """
@@ -86,14 +128,17 @@ defmodule Scriba.Circuit do
     if bump(name, version, :wipeout) >= @wipeout_threshold, do: :halt, else: :continue
   end
 
-  @doc "Clears all failure state — called whenever a batch commits."
+  @doc """
+  Clears all failure state — called whenever a batch that moved a cursor
+  commits. A batch of duplicates commits too, and proves nothing.
+  """
   @spec reset(String.t(), pos_integer()) :: :ok
   def reset(name, version) do
     if :ets.whereis(@table) != :undefined do
       :ets.delete(@table, {name, version})
     end
 
-    :ok
+    clear_losses(name, version)
   end
 
   defp bump(name, version, counter) do

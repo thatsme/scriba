@@ -60,6 +60,7 @@ real database. `mix test` in this directory runs them:
 | Test | What it establishes |
 |---|---|
 | `ack_loss_test.exs` | An event still in its handler survives a crash that acknowledged later events. Fails on 0.1.2, passes since 0.1.3. |
+| `commit_order_after_failure_test.exs` | One failed commit with `buffer_size: 500` loses no event that was in flight behind it. Fails on 0.2.2. |
 | `standby_test.exs` | A projection that cannot get its subscription stands by and takes over when the holder dies. |
 | `watermark_test.exs` | A caught-up projection's watermark equals the last position, and never runs ahead of the read model. |
 | `multi_node_contention_test.exs` | A projection that loses the subscription race does not damage the one that has it. |
@@ -97,7 +98,8 @@ The adapter default is one in-flight event per subscriber. Acknowledgement
 happens after the batch commits, so a batcher holding a single event waits out
 its whole `:batch_timeout` before acking and releasing the next one —
 `:parallelism` cannot raise a ceiling imposed upstream of it. See
-`Scriba.Source.Commanded` for the tradeoff that comes with a larger buffer.
+`Scriba.Source.Commanded` for the tradeoff that comes with a larger buffer, and
+`Scriba.Source` for what keeps events behind a failed one from overtaking it.
 
 Absolute numbers are hardware- and configuration-specific. The ratio between
 rows is the durable finding.

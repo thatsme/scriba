@@ -6,6 +6,7 @@ defmodule Scriba.Projection.Pipeline do
   require Logger
 
   alias Broadway.Message
+  alias Scriba.Delivery
   alias Scriba.Projection.Coordinator
 
   # Default retry policy per architecture §9.1:
@@ -15,6 +16,10 @@ defmodule Scriba.Projection.Pipeline do
   # entries — the third is unused at the default max_attempts=3 but
   # available if a user bumps max_attempts to 4 without overriding backoff.
   @default_retry %{max_attempts: 3, backoff: [100, 1000, 10_000]}
+
+  # The states of the `:watched` flag in the context; 0 is "not yet known".
+  @watched 1
+  @refused 2
 
   def start_link(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -52,11 +57,16 @@ defmodule Scriba.Projection.Pipeline do
         projection: %{name: name, version: version}
       )
 
-    Broadway.start_link(__MODULE__,
+    # Set once every worker is watched; see await_watched/1.
+    watched = :atomics.new(1, [])
+
+    __MODULE__
+    |> Broadway.start_link(
       name: via_tuple(name, version),
       producer: [
         module: {source_module, source_opts},
-        concurrency: 1
+        concurrency: 1,
+        transformer: {Delivery, :stamp, [projection: {name, version, parallelism}]}
       ],
       processors: [
         default: [
@@ -66,6 +76,8 @@ defmodule Scriba.Projection.Pipeline do
       ],
       batchers: [
         default: [
+          # One batch at a time. `Scriba.Delivery` depends on it: a batch must
+          # know how the one before it ended.
           concurrency: 1,
           batch_size: batch_size,
           batch_timeout: batch_timeout
@@ -77,10 +89,54 @@ defmodule Scriba.Projection.Pipeline do
         target_state: target_state,
         handler: handler,
         repo: repo,
-        retry: retry_config
+        retry: retry_config,
+        watched: watched
       }
     )
+    |> watch_workers(name, version, parallelism, watched)
   end
+
+  # The Coordinator watches the processes that hold events between the producer
+  # and the commit. The producer is not among them: it dies on purpose, and its
+  # death is a replay.
+  #
+  # One that is not watched could take events with it unnoticed, so a Pipeline
+  # whose workers are not exactly the expected ones does not start.
+  defp watch_workers({:ok, pid}, name, version, parallelism, watched) do
+    workers = find_workers(via_tuple(name, version))
+    expected = parallelism + 2
+
+    if length(workers) == expected do
+      Coordinator.watch_workers(name, version, pid, workers)
+      :atomics.put(watched, 1, @watched)
+      {:ok, pid}
+    else
+      :atomics.put(watched, 1, @refused)
+      Process.unlink(pid)
+      Broadway.stop(pid, :shutdown, :infinity)
+      {:error, {:unexpected_pipeline_workers, expected: expected, found: length(workers)}}
+    end
+  end
+
+  defp watch_workers(other, _name, _version, _parallelism, _watched), do: other
+
+  # `Broadway.topology/1` names each stage; its processes add an index to that.
+  defp find_workers(broadway) do
+    topology = Broadway.topology(broadway)
+    batchers = Keyword.fetch!(topology, :batchers)
+
+    stages =
+      for %{name: name, concurrency: concurrency} <- topology[:processors] ++ batchers,
+          index <- 0..(concurrency - 1),
+          do: indexed(name, index)
+
+    (Enum.map(batchers, & &1.batcher_name) ++ stages)
+    |> Enum.map(&GenServer.whereis/1)
+    |> Enum.filter(&is_pid/1)
+  end
+
+  defp indexed({:via, Registry, {registry, {name, version, stage}}}, index),
+    do: {:via, Registry, {registry, {name, version, "#{stage}_#{index}"}}}
 
   # Public for testability — exposes the same parse/validate logic
   # start_link/1 uses, so tests can assert configuration shape without
@@ -175,6 +231,33 @@ defmodule Scriba.Projection.Pipeline do
 
   @impl Broadway
   def handle_message(_processor, %Message{data: %Scriba.Event{} = event} = msg, ctx) do
+    if await_watched(ctx.watched) and Delivery.live?(msg, current_delivery(ctx)) do
+      handle_event(event, msg, ctx)
+    else
+      # Behind a failure. Passed on rather than failed here, so that the batch
+      # processor reports the events held back once per batch.
+      Message.put_data(msg, %{event: event, handler_result: :held_back})
+    end
+  end
+
+  # Events arrive while the Pipeline is still starting. A handler that kills its
+  # process must not run before somebody would notice, so the first ones wait
+  # the moment it takes. False if the Pipeline is not going to start.
+  defp await_watched(watched) do
+    case :atomics.get(watched, 1) do
+      @watched ->
+        true
+
+      @refused ->
+        false
+
+      _not_yet ->
+        Process.sleep(1)
+        await_watched(watched)
+    end
+  end
+
+  defp handle_event(event, msg, ctx) do
     handler_result =
       if already_committed?(event, ctx) do
         # Source-side dedup: the source has redelivered
@@ -336,6 +419,126 @@ defmodule Scriba.Projection.Pipeline do
 
   @impl Broadway
   def handle_batch(_batcher, messages, _batch_info, ctx) do
+    %{name: name, version: version} = ctx.projection
+    current = current_delivery(ctx)
+    {live, finished} = Enum.split_with(messages, &committable?(&1, current))
+
+    cond do
+      # Halted already, whatever else may be wrong.
+      current == :halted ->
+        hold_back(messages, current, ctx)
+
+      unnumbered = Enum.find(messages, &(not Delivery.numbered?(&1))) ->
+        refuse(unnumbered, messages, ctx)
+
+      live == [] ->
+        hold_back(finished, current, ctx)
+
+      Delivery.gapless?(live, name, version) ->
+        commit_live(live, ctx) ++ hold_back(finished, current, ctx)
+
+      true ->
+        fail_all(live, :events_missing, ctx) ++ hold_back(finished, current, ctx)
+    end
+  end
+
+  # What was held back before its handler ran has no result to commit.
+  defp committable?(message, current),
+    do: message.data.handler_result != :held_back and Delivery.live?(message, current)
+
+  # A message the producer did not number has no place in the order, so there is
+  # no telling what committing it would skip. The projection is being fed past
+  # its source, which only a person can put right.
+  defp refuse(message, messages, ctx) do
+    %{stream_id: stream_id, position: position} = message.data.event
+
+    halt(
+      {:unnumbered_message, stream_id: stream_id, position: position},
+      "message did not come from the source",
+      """
+      An event of stream #{inspect(stream_id)} at position #{inspect(position)} did
+      not come from the projection's source, so its place in the order is unknown.
+      `Broadway.push_messages/2` delivers events this way; Scriba does not support it.
+      """,
+      messages,
+      ctx
+    )
+  end
+
+  defp commit_live(messages, ctx) do
+    result = commit_batch(messages, ctx)
+
+    if Enum.all?(result, &(&1.status == :ok)),
+      do: Delivery.resolve(messages, ctx.projection.name, ctx.projection.version)
+
+    result
+  end
+
+  # Broadway catches whatever handle_message/3 or handle_batch/4 raises, throws
+  # or exits with, and calls this before it passes on any later event or starts
+  # the next batch. So a delivery is finished in time here, and a crash waits
+  # its turn in the backoff like any other failure.
+  @impl Broadway
+  def handle_failed(messages, ctx) do
+    {crashed, decided} = Enum.split_with(messages, &match?(%{status: {_kind, _, _}}, &1))
+
+    case crashed do
+      [] -> decided
+      [%{status: {_kind, reason, _stacktrace}} | _] -> fail_all(crashed, reason, ctx) ++ decided
+    end
+  end
+
+  defp hold_back([], _current, _ctx), do: []
+
+  defp hold_back(messages, current, ctx) do
+    why = if current == :halted, do: :halted, else: :replay
+
+    :telemetry.execute(
+      [:scriba, :projection, :batch, :held_back],
+      %{count: length(messages)},
+      %{projection: ctx.projection, reason: why}
+    )
+
+    Logger.debug(fn ->
+      "Scriba projection #{ctx.projection.name} v#{ctx.projection.version} held back " <>
+        "#{length(messages)} event(s): #{why}"
+    end)
+
+    Enum.map(messages, &Message.failed(&1, {:scriba_held_back, why}))
+  end
+
+  defp current_delivery(ctx), do: Delivery.current(ctx.projection.name, ctx.projection.version)
+
+  defp fail_all(messages, reason, ctx) do
+    failure = fail_delivery(reason, messages, ctx)
+    Enum.map(messages, &Message.failed(&1, failure))
+  end
+
+  # Finishes the delivery these messages belong to, and returns the reason to
+  # fail them with. Only the first failure of a delivery takes a backoff step
+  # and asks for a replay; the rest are behind it.
+  defp fail_delivery(reason, [message | _], ctx) do
+    %{name: name, version: version} = ctx.projection
+
+    case Delivery.fail(name, version, Delivery.delivery(message)) do
+      {:first, producer} ->
+        delay = Scriba.Circuit.record_transient(name, version)
+        Coordinator.expect_replay(name, version, producer, delay)
+
+        Logger.warning(
+          "Scriba projection #{name} v#{version}: a batch was not resolved, and nothing " <>
+            "after it will be committed until it is delivered again (replay in #{delay} ms): " <>
+            inspect(reason)
+        )
+
+        {:scriba_replay, reason, delay}
+
+      :already ->
+        {:scriba_held_back, :replay}
+    end
+  end
+
+  defp commit_batch(messages, ctx) do
     # Partition into success-shape and failure-shape results. Failure-shape
     # is when the handler returned {:error, _} OR the engine caught a
     # handler raise and tagged it {:exception, exception, stacktrace}. Those
@@ -406,8 +609,10 @@ defmodule Scriba.Projection.Pipeline do
         end)
 
         # A clean commit clears both the transient backoff escalation and the
-        # integrity-wipeout streak.
-        Scriba.Circuit.reset(ctx.projection.name, ctx.projection.version)
+        # integrity-wipeout streak. A batch that advanced nothing proves
+        # nothing: after a replay it can consist of duplicates alone.
+        if stream_advances != %{},
+          do: Scriba.Circuit.reset(ctx.projection.name, ctx.projection.version)
 
         # batch_size = events Broadway saw in this batch, including those
         # whose handler returned :skip and those that dead-lettered.
@@ -457,12 +662,11 @@ defmodule Scriba.Projection.Pipeline do
   defp handle_commit_failure(reason, messages, good_messages, dead_letters, ctx, start_time) do
     case Scriba.Failure.classify(reason) do
       :transient ->
-        # Carry an escalating delay to the producer so it waits before dying.
+        # Carries an escalating delay to the producer so it waits before dying.
         # Nothing else throttles this path: without it the producer crashes as
         # fast as batches form and exhausts the supervisor's restart budget in
         # seconds, no matter how large that budget is.
-        delay = Scriba.Circuit.record_transient(ctx.projection.name, ctx.projection.version)
-        Enum.map(messages, &Message.failed(&1, {:scriba_replay, reason, delay}))
+        fail_all(messages, reason, ctx)
 
       _deterministic ->
         fallback_per_event(reason, messages, good_messages, dead_letters, ctx, start_time)
@@ -526,8 +730,7 @@ defmodule Scriba.Projection.Pipeline do
 
       outcome.unresolved > 0 ->
         # Committed work stands; the batch replays and dedup filters it.
-        delay = Scriba.Circuit.record_transient(ctx.projection.name, ctx.projection.version)
-        Enum.map(messages, &Message.failed(&1, {:scriba_replay, batch_reason, delay}))
+        fail_all(messages, batch_reason, ctx)
 
       true ->
         # Everything resolved — committed or dead-lettered. The poison event
@@ -660,29 +863,46 @@ defmodule Scriba.Projection.Pipeline do
   # fixable deploy-ordering mistake; replaying loops forever. Halt — but
   # announce it, because a silent stall is the failure this library had.
   defp halt_batch(reason, messages, ctx) do
+    halt(
+      reason,
+      Scriba.Failure.label(reason),
+      """
+      A batch failed with a structural error, which neither replaying nor
+      dead-lettering can resolve: #{Scriba.Failure.label(reason)}
+
+      #{inspect(reason)}
+
+      This usually means handler code was deployed ahead of its migration, or the
+      projection lacks a privilege it needs.
+      """,
+      messages,
+      ctx
+    )
+  end
+
+  defp halt(reason, label, explanation, messages, ctx) do
     # Make it queryable, not just observable at the instant it happens.
     # Telemetry and the log below are edge-triggered: an operator who was not
     # subscribed when this fired would otherwise see `Scriba.info/2` report
     # `:running` for a projection that will never move again.
+    #
+    # Recorded here as well, because the Coordinator hears of it by message and
+    # the batches already in flight must not commit in the meantime.
+    Delivery.halt(ctx.projection.name, ctx.projection.version)
     Coordinator.halt(ctx.projection.name, ctx.projection.version, reason)
 
     :telemetry.execute(
       [:scriba, :projection, :halted],
       %{system_time: System.system_time()},
-      %{projection: ctx.projection, reason: reason, failure: Scriba.Failure.label(reason)}
+      %{projection: ctx.projection, reason: reason, failure: label}
     )
 
     Logger.error("""
     Scriba projection #{ctx.projection.name} v#{ctx.projection.version} halted.
 
-    A batch failed with a structural error, which neither replaying nor
-    dead-lettering can resolve: #{Scriba.Failure.label(reason)}
-
-    #{inspect(reason)}
-
-    This usually means handler code was deployed ahead of its migration, or the
-    projection lacks a privilege it needs. The projection is not acknowledging
-    events and will make no progress until it is fixed and restarted.
+    #{explanation}
+    The projection is not acknowledging events and will make no progress until
+    this is fixed and it is restarted.
     """)
 
     Enum.map(messages, &Message.failed(&1, {:scriba_halt, reason}))

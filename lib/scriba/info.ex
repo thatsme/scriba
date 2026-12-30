@@ -31,9 +31,15 @@ defmodule Scriba.Info do
   fixed and the projection restarted. Nothing is lost: no event is
   acknowledged and no cursor advances.
 
+  Less often it is not the schema: a pipeline process died five times in a row
+  without progress, a custom source did not send its events again after a
+  failure (`Scriba.Source`), or a message did not come from the source.
+
   `:halt_reason` carries the underlying error — usually a `Postgrex.Error`
-  whose SQLSTATE names the cause, or `{:integrity_wipeout, n}` when a whole
-  batch failed on integrity grounds — and is retained once set, including
+  whose SQLSTATE names the cause, `{:integrity_wipeout, n}` when a whole
+  batch failed on integrity grounds, or one of
+  `{:pipeline_process_lost, reason}`, `{:source_did_not_replay, module}` and
+  `{:unnumbered_message, details}` — and is retained once set, including
   after `Scriba.stop/2` moves a halted projection to `:stopped`. Polling
   `status` is enough to detect it — you do not have to have been subscribed to
   `[:scriba, :projection, :halted]` at the instant it fired.

@@ -65,11 +65,10 @@ defmodule Scriba.Target do
   > #### Verification status {: .warning}
   >
   > The replay half of this — source refuses to ack, forces redelivery, dedup
-  > filters what committed — is exercised through `Scriba.Test.Source`, which
-  > requeues failed messages in position order, and against real Postgres for
-  > the integrity and structural classes. It has **not** been run against a
-  > real event store, so conservation across an event-store outage is
-  > unverified. See `Scriba.BatchCommitError`.
+  > filters what committed — is tested with `Scriba.Source.Commanded` and real
+  > commits on an in-memory event store, for every failure class. Against a
+  > real event store it is tested for one transient commit failure. An outage
+  > of the event store itself is unverified. See `Scriba.BatchCommitError`.
 
   ## stream_advances invariant
 

@@ -7,7 +7,11 @@ the design research isn't lost when these become priorities.
 
 ## PD1 — exactly-once under crash (chaos-engineering property test)
 
-**Status:** deferred from v0.1.
+**Status:** deferred from v0.1. In part overtaken: killed processors, batchers
+and batch processors, and every kind of failed event, are covered by the
+properties in `commit_order_after_failure_test.exs` and
+`recovery_after_failure_test.exs` (architecture §10.5). What remains is killing
+the Coordinator, the source and the whole Pipeline at random.
 
 v0.1 ships PD2 + PD3 + the fast-suite dedup integration test. Together
 with the read-model `event_id` PK rejecting duplicates pre-commit, those
@@ -72,7 +76,9 @@ Include all three with uniform random selection per crash point.
 
 The Test source is deliberately scoped: the cursor lives in the source
 process and dies with it. Pipeline kill = source kill. New source has
-`:start_from: 0` unless we explicitly pass the cursor.
+`:start_from: 0` unless we explicitly pass the cursor. The one exception is a
+producer that ends after a failure: it leaves its replacement the
+unacknowledged events.
 
 For PD1 to test exactly-once meaningfully, the post-crash source must
 resume from the acked cursor, not from zero — otherwise we're testing

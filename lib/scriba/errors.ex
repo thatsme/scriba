@@ -40,13 +40,13 @@ defmodule Scriba.BatchCommitError do
   ## Verification status
 
   This mechanism — refuse to ack, kill the producer, rewind the subscription,
-  back off, replay — is exercised by the suite through `Scriba.Test.Source`,
-  which requeues failed messages in position order, and against real Postgres
-  for integrity and structural commit failures.
+  back off, replay — is exercised by the suite through
+  `Scriba.Source.Commanded` on an in-memory event store that follows the
+  delivery rules of a persistent subscription, with real commits to Postgres.
 
-  It has **not** been run against a real event store, so the conservation
-  identity across an event-store outage — as opposed to a database one —
-  remains unverified. `bench/` is where that would be measured.
+  Against a real event store it has been run for one case: a single transient
+  commit failure with `buffer_size: 500` (`bench/`). An outage of the event
+  store itself, as opposed to the database, remains unverified.
   """
 
   defexception [:count, :reason]

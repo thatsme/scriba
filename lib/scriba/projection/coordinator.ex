@@ -5,6 +5,8 @@ defmodule Scriba.Projection.Coordinator do
 
   require Logger
 
+  alias Scriba.Circuit
+  alias Scriba.Delivery
   alias Scriba.Projection.Pipeline
   alias Scriba.Watermark
 
@@ -20,6 +22,14 @@ defmodule Scriba.Projection.Coordinator do
     :pipeline_ref,
     :repo,
     :lag_interval,
+    :replay_grace,
+    # Monitors of the processes that hold events between producer and commit,
+    # and the Pipeline they belong to.
+    workers_of: nil,
+    worker_refs: %{},
+    # Why one of them died and in which delivery, from its DOWN until the
+    # Pipeline is replaced.
+    lost: nil,
     # Tracks whether the `:initializing → :running` transition has fired
     # the `[:scriba, :projection, :started]` telemetry event yet. Pipeline
     # DOWN → re-initializing → re-running cycles MUST NOT re-emit
@@ -58,6 +68,15 @@ defmodule Scriba.Projection.Coordinator do
   # one. `lag_interval: 0` turns it off.
   @default_lag_interval 5_000
 
+  # How long a source may take, on top of the backoff, to begin a new delivery
+  # after a failure. Generous: a producer can be in the middle of a database
+  # write that has to time out first.
+  @default_replay_grace 30_000
+
+  # A Pipeline that dies as a whole takes its processes with it, and their DOWN
+  # messages arrive first. This is how long to wait for the Pipeline's own.
+  @worker_down_settle 50
+
   ## Public API
 
   def start_link(opts) do
@@ -92,6 +111,19 @@ defmodule Scriba.Projection.Coordinator do
   """
   def halt(name, version, reason) do
     :gen_statem.cast(via_tuple(name, version), {:halt, reason})
+  end
+
+  @doc """
+  Tells the Coordinator that a delivery failed and `producer` has to be replaced
+  within `delay` plus a grace period.
+  """
+  def expect_replay(name, version, producer, delay) do
+    :gen_statem.cast(via_tuple(name, version), {:expect_replay, producer, delay})
+  end
+
+  @doc "Tells the Coordinator which processes of `pipeline` hold events."
+  def watch_workers(name, version, pipeline, workers) do
+    :gen_statem.cast(via_tuple(name, version), {:watch_workers, pipeline, workers})
   end
 
   def pause(name, version), do: :gen_statem.call(via_tuple(name, version), :pause)
@@ -146,7 +178,8 @@ defmodule Scriba.Projection.Coordinator do
       handler: Keyword.fetch!(opts, :handler),
       supervisor_pid: Keyword.fetch!(opts, :supervisor_pid),
       repo: Scriba.Position.resolve_repo(opts, target_spec),
-      lag_interval: Keyword.get(opts, :lag_interval, @default_lag_interval)
+      lag_interval: Keyword.get(opts, :lag_interval, @default_lag_interval),
+      replay_grace: Keyword.get(opts, :replay_grace, @default_replay_grace)
     }
 
     schedule_lag_tick(data)
@@ -157,6 +190,11 @@ defmodule Scriba.Projection.Coordinator do
     # Coordinator crash → init/1 re-runs → cache is wiped and reloaded from
     # Postgres, which is the crash-recovery semantic we want.
     Scriba.Position.init_cache(data.name, data.version, repo: data.repo)
+
+    # A new Coordinator is a new start: any halt is over. The Pipeline that
+    # recorded it was taken down before this process was started.
+    Delivery.reset(data.name, data.version)
+    Circuit.clear_losses(data.name, data.version)
 
     # Start in :initializing. Coordinator polls for the Pipeline's
     # registration via the @poll_interval state_timeout. Once the Pipeline
@@ -182,6 +220,7 @@ defmodule Scriba.Projection.Coordinator do
     # wipe-on-entry; this drop matters for projections the user explicitly
     # stops and never restarts.
     Scriba.Position.drop_cache(data.name, data.version)
+    Delivery.reset(data.name, data.version)
     :keep_state_and_data
   end
 
@@ -324,15 +363,134 @@ defmodule Scriba.Projection.Coordinator do
   # ask for and has not fixed the cause of.
   def handle_event(
         :info,
-        {:DOWN, ref, :process, _pid, _reason},
+        {:DOWN, ref, :process, pid, _reason},
         state,
         %{pipeline_ref: ref} = data
       )
       when state in [:running, :paused, :halted] do
+    data = if data.workers_of == pid, do: demonitor_workers(data), else: data
+
     {:next_state, :initializing,
      %{data | pipeline_pid: nil, pipeline_ref: nil, ready_state: state},
      [{:next_event, :internal, :try_monitor}]}
   end
+
+  ## A processor, batcher or batch processor DOWN
+  #
+  # Broadway replaces the process, but not the events it held: the producer
+  # does not know they are gone and will not send them again. Whatever comes
+  # after them is held back, and if nothing does, the projection waits for
+  # ever. So the whole Pipeline is replaced, which makes the source start over
+  # from what it last had acknowledged.
+  def handle_event(:cast, {:watch_workers, pipeline, workers}, _state, data) do
+    data = demonitor_workers(data)
+    refs = Map.new(workers, &{Process.monitor(&1), &1})
+    {:keep_state, %{data | workers_of: pipeline, worker_refs: refs}}
+  end
+
+  def handle_event(:info, {:DOWN, ref, :process, _pid, reason}, state, data)
+      when state in [:initializing, :running, :paused] and is_map_key(data.worker_refs, ref) do
+    # One restart covers all of them, but the first to go is not always the one
+    # that says why: Broadway takes the others down with `:shutdown`.
+    lost =
+      case data.lost do
+        nil ->
+          Process.send_after(self(), {:replace_pipeline, data.workers_of}, @worker_down_settle)
+          {reason, Delivery.last(data.name, data.version)}
+
+        {:shutdown, delivery} ->
+          {reason, delivery}
+
+        already_known ->
+          already_known
+      end
+
+    {:keep_state, %{data | lost: lost, worker_refs: Map.delete(data.worker_refs, ref)}}
+  end
+
+  def handle_event(:info, {:replace_pipeline, pid}, state, %{workers_of: pid} = data)
+      when state in [:initializing, :running, :paused] and data.lost != nil do
+    {reason, delivery} = data.lost
+    data = %{demonitor_workers(data) | workers_of: pid}
+
+    # A failure may have ended the delivery first, and the next one may have
+    # begun since. That one ends here too: its processes are not watched.
+    found_first? = delivery == nil or Delivery.fail(data.name, data.version, delivery) != :already
+    Delivery.fail(data.name, data.version)
+
+    case count_loss(reason, data) do
+      :halt ->
+        halt(
+          {:pipeline_process_lost, reason},
+          "pipeline process lost repeatedly",
+          "A pipeline process died (#{inspect(reason)}) again and again, and no cursor " <>
+            "moved in between. An event whose handler kills its own process does this. " <>
+            "Fix the cause and restart the projection.",
+          data
+        )
+
+      :continue ->
+        delay = restart_delay(reason, found_first?, data)
+        Process.send_after(self(), {:stop_pipeline, pid}, delay)
+        {:keep_state, data}
+    end
+  end
+
+  def handle_event(:info, {:stop_pipeline, pid}, state, %{workers_of: pid})
+      when state in [:initializing, :running, :paused] do
+    # Stopped, not killed: its processes have to release their names before a
+    # replacement can start. Stopped by exit, not through the supervisor, so
+    # that it counts against the restart budget. Not waited for; the DOWN of
+    # the Pipeline says when it is gone.
+    spawn(fn ->
+      try do
+        Broadway.stop(pid, :shutdown, :infinity)
+      catch
+        :exit, _already_gone -> :ok
+      end
+    end)
+
+    :keep_state_and_data
+  end
+
+  # The Pipeline went down, or the projection was stopped or halted, meanwhile.
+  def handle_event(:info, {:stop_pipeline, _pid}, _state, _data), do: :keep_state_and_data
+
+  def handle_event(:info, {:replace_pipeline, _pid}, _state, _data), do: :keep_state_and_data
+
+  ## A source that does not replay
+  #
+  # After a failure nothing more from that producer is committed. A source that
+  # goes on sending from it would leave the projection standing still for good,
+  # so the projection halts and says why.
+  def handle_event(:cast, {:expect_replay, producer, delay}, _state, data) do
+    # Nothing more from this producer will be committed, so it need not send
+    # any more. A source that starts over dies with the pause; one that does not
+    # would otherwise send the same events round and round.
+    pause_failed_producer(producer, data)
+    Process.send_after(self(), {:check_replay, producer}, delay + data.replay_grace)
+    :keep_state_and_data
+  end
+
+  def handle_event(:info, {:check_replay, producer}, state, data)
+      when state in [:running, :paused] do
+    if Process.alive?(producer) and Delivery.failed_from?(data.name, data.version, producer) do
+      {source_module, _source_opts} = data.source_spec
+
+      halt(
+        {:source_did_not_replay, source_module},
+        "source did not replay",
+        "After a failed batch, #{inspect(source_module)} did not start again from what was " <>
+          "last acknowledged, so no later event can be committed safely. Restart the " <>
+          "projection to continue; see the duty after a failure in Scriba.Source.",
+        data
+      )
+    else
+      :keep_state_and_data
+    end
+  end
+
+  def handle_event(:info, {:check_replay, _producer}, _state, _data), do: :keep_state_and_data
 
   # Any other state deliberately has no Pipeline to mourn: `:stopped` and
   # `:draining` took it down themselves, and `:initializing` has not got one
@@ -451,6 +609,73 @@ defmodule Scriba.Projection.Coordinator do
 
   ## Helpers
 
+  # A halt the Coordinator decides on. The other kind is reported to it: see
+  # halt/3.
+  defp halt(reason, label, explanation, data) do
+    Delivery.halt(data.name, data.version)
+
+    :telemetry.execute(
+      [:scriba, :projection, :halted],
+      %{system_time: System.system_time()},
+      %{projection: %{name: data.name, version: data.version}, reason: reason, failure: label}
+    )
+
+    Logger.error("Scriba projection #{data.name} v#{data.version} halted. #{explanation}")
+    {:next_state, :halted, %{data | halt_reason: reason}}
+  end
+
+  # `:shutdown` alone is Broadway restarting its own processes, which it does
+  # when a producer was replaced three times within a second. The producer went
+  # with them, so the source has started over and no event is stranded.
+  defp count_loss(:shutdown, _data), do: :continue
+  defp count_loss(_reason, data), do: Circuit.record_loss(data.name, data.version)
+
+  defp restart_delay(:shutdown, _found_first?, _data), do: 0
+
+  # A failure ended the delivery before the process was found dead. It has been
+  # reported, and its backoff step taken.
+  defp restart_delay(_reason, false, data), do: Circuit.current_delay(data.name, data.version)
+
+  defp restart_delay(reason, true, data) do
+    delay = Circuit.record_transient(data.name, data.version)
+
+    :telemetry.execute(
+      [:scriba, :projection, :pipeline_process_lost],
+      %{system_time: System.system_time(), restart_in_ms: delay},
+      %{projection: %{name: data.name, version: data.version}, reason: reason}
+    )
+
+    Logger.warning(
+      "Scriba projection #{data.name} v#{data.version} lost a pipeline process " <>
+        "(#{inspect(reason)}). Restarting the pipeline in #{delay} ms."
+    )
+
+    delay
+  end
+
+  # The source is the user's code, and this runs in the process the projection's
+  # state lives in. A source that does not pause costs work, not events: what it
+  # goes on sending is held back until the check for a replay settles it.
+  defp pause_failed_producer(producer, data) do
+    {source_module, _source_opts} = data.source_spec
+
+    try do
+      source_module.pause(producer)
+    catch
+      kind, reason -> {kind, reason}
+    end
+    |> case do
+      :ok ->
+        :ok
+
+      other ->
+        Logger.warning(
+          "Scriba projection #{data.name} v#{data.version}: #{inspect(source_module)}.pause/1 " <>
+            "did not return :ok after a failed batch: #{inspect(other)}"
+        )
+    end
+  end
+
   # Exactly once per Coordinator-process lifetime: a Pipeline that goes DOWN
   # and is re-monitored does not re-fire. See defstruct for the rationale.
   defp emit_started_once(%{started: true} = data), do: data
@@ -532,6 +757,11 @@ defmodule Scriba.Projection.Coordinator do
 
   defp demonitor_pipeline(%{pipeline_ref: ref} = data) do
     Process.demonitor(ref, [:flush])
-    %{data | pipeline_ref: nil}
+    %{demonitor_workers(data) | pipeline_ref: nil}
+  end
+
+  defp demonitor_workers(data) do
+    Enum.each(data.worker_refs, fn {ref, _pid} -> Process.demonitor(ref, [:flush]) end)
+    %{data | workers_of: nil, worker_refs: %{}, lost: nil}
   end
 end

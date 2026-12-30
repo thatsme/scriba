@@ -122,6 +122,7 @@ defmodule Scriba.MixProject do
         "Scriba.Projections.Supervisor",
         "Scriba.Projection.Supervisor",
         "Scriba.Projection.Coordinator",
+        "Scriba.Delivery",
         "Scriba.Projection.Pipeline",
         "Scriba.Projection.Pipeline.handle_batch/4",
         "Scriba.Source.Commanded.start_link/1",

@@ -8,14 +8,15 @@ defmodule Scriba.Test.Source do
     * On `start_link/1`, accepts an optional `:start_from` cursor; only
       events whose `position` is strictly greater than `start_from` are
       ever yielded by this source's instance.
-    * Implements `Broadway.Acknowledger`; a successful ack advances the
-      source's `acked_cursor` to the maximum acked position. Failed acks
-      do not advance the cursor.
-    * The cursor lives in this process's GenStage state. It dies with the
-      source — mirroring Commanded's behaviour where tearing down a
-      subscription forgets its cursor. To resume from a previous run,
-      pass the previously-observed `acked_cursor/1` value as `:start_from`
-      on the next `start_link/1`.
+    * Implements `Broadway.Acknowledger`; the source's `acked_cursor` is the
+      position up to which every event it sent has been acknowledged.
+    * After a failure it does what `Scriba.Source` asks of a source: this
+      process ends, and its replacement sends everything unacknowledged again,
+      in order. `Scriba.Test.RequeueingSource` is one that does not.
+    * Otherwise the cursor dies with the source — mirroring Commanded's
+      behaviour where tearing down a subscription forgets its cursor. To
+      resume from a previous run, pass the previously-observed
+      `acked_cursor/1` value as `:start_from` on the next `start_link/1`.
 
   ## Why a cursor
 
@@ -53,8 +54,8 @@ defmodule Scriba.Test.Source do
   ## Public inspection API
 
   @doc """
-  Returns the source's current `acked_cursor` — the maximum position
-  whose ack has been received. Suitable for use as `:start_from` on a
+  Returns the source's current `acked_cursor` — the position up to which
+  everything has been acknowledged. Suitable for use as `:start_from` on a
   subsequent `start_link/1`.
   """
   @spec acked_cursor(GenServer.server()) :: non_neg_integer()
@@ -105,11 +106,23 @@ defmodule Scriba.Test.Source do
 
     # Filter events at init: anything at or below start_from is
     # considered "already acked by a prior incarnation" and never yielded.
-    queue = Enum.filter(events, fn e -> e.position > start_from end)
+    # A producer that ended to replay leaves behind what its successor has to
+    # send. The key is the supervisor both run under, so nothing else finds it.
+    {acked_cursor, queue} =
+      :persistent_term.get(
+        handover_key(),
+        {start_from, Enum.filter(events, fn e -> e.position > start_from end)}
+      )
+
+    :persistent_term.erase(handover_key())
 
     state = %{
       queue: queue,
-      acked_cursor: start_from,
+      # Sent and not yet covered by `acked_cursor`, oldest first.
+      in_flight: :queue.new(),
+      # Acknowledged ahead of an event that is still in flight.
+      acked: MapSet.new(),
+      acked_cursor: acked_cursor,
       # Pause state. While `paused: true`, handle_demand
       # accumulates demand into pending_demand and yields nothing. On
       # resume, the source drains pending_demand from the queue.
@@ -130,9 +143,7 @@ defmodule Scriba.Test.Source do
 
   def handle_demand(demand, %{queue: queue} = state) when demand > 0 do
     {to_send, remaining} = Enum.split(queue, demand)
-    messages = Enum.map(to_send, &to_message(&1, self()))
-
-    {:noreply, messages, %{state | queue: remaining}}
+    emit(to_send, %{state | queue: remaining})
   end
 
   @impl GenStage
@@ -149,23 +160,17 @@ defmodule Scriba.Test.Source do
   end
 
   @impl GenStage
-  def handle_info({:advance_acked_cursor, position}, state) do
-    new_acked = max(state.acked_cursor, position)
-    {:noreply, [], %{state | acked_cursor: new_acked}}
+  def handle_info({:acked, events}, state) do
+    {:noreply, [], advance(%{state | acked: MapSet.union(state.acked, MapSet.new(events))})}
   end
 
-  # Failed messages return to the head of the queue, in position order.
-  #
-  # This is the double's stand-in for what the real source does on a failed
-  # batch: refuse to acknowledge, let the producer die, and let the event
-  # store rewind the subscription so the batch is redelivered. Without it the
-  # events were simply dropped — the same defect this library was fixing in
-  # Scriba.Source.Commanded.ack/3, sitting in the instrument used to verify
-  # the fix. An instrument that silently loses events on failure cannot
-  # falsify "everything landed".
-  def handle_info({:requeue, events}, state) do
-    queue = Enum.sort_by(events ++ state.queue, & &1.position)
-    {:noreply, [], %{state | queue: queue}}
+  # What the real source does on a failed batch: wait as long as it was told
+  # to, end, and let the replacement send again what was not acknowledged.
+  def handle_info({:replay, delay}, state) do
+    Process.sleep(delay)
+    unacknowledged = :queue.to_list(state.in_flight) ++ state.queue
+    :persistent_term.put(handover_key(), {state.acked_cursor, unacknowledged})
+    {:stop, {:shutdown, :replay}, state}
   end
 
   def handle_info(:scriba_pause, state) do
@@ -179,10 +184,8 @@ defmodule Scriba.Test.Source do
     # be added — for a finite Test queue, that's "never," and the residual
     # demand is harmless).
     {to_send, remaining} = Enum.split(queue, demand)
-    messages = Enum.map(to_send, &to_message(&1, self()))
-
-    {:noreply, messages,
-     %{state | paused: false, queue: remaining, pending_demand: demand - length(messages)}}
+    left = demand - length(to_send)
+    emit(to_send, %{state | paused: false, queue: remaining, pending_demand: left})
   end
 
   def handle_info(_other, state), do: {:noreply, [], state}
@@ -191,50 +194,53 @@ defmodule Scriba.Test.Source do
 
   @impl Broadway.Acknowledger
   def ack(source_pid, successful, failed) do
-    # Per-message data carries the event position; lift the max from the
-    # successful set and ask the source to advance. Async send rather than
-    # synchronous call so ack/3 (called from Broadway processor processes)
-    # never blocks on the source.
-    case successful do
-      [] ->
-        :ok
+    # Runs in a Broadway process, so it only sends.
+    send(source_pid, {:acked, Enum.map(successful, &sent_event/1)})
 
-      msgs ->
-        max_pos =
-          msgs
-          |> Enum.map(fn msg ->
-            {_mod, _ref, position} = msg.acknowledger
-            position
-          end)
-          |> Enum.max()
-
-        send(source_pid, {:advance_acked_cursor, max_pos})
-    end
-
-    # Failed messages go back on the queue rather than into the void. See
-    # handle_info({:requeue, _}, _) for why this matters.
-    case failed do
-      [] -> :ok
-      msgs -> send(source_pid, {:requeue, Enum.map(msgs, &extract_event/1)})
+    for %{status: status} <- failed do
+      case status do
+        # Behind an earlier failure, which has asked for the replay already.
+        {:failed, {:scriba_held_back, _why}} -> :ok
+        # Halted: a replay would only meet the same failure.
+        {:failed, {:scriba_halt, _reason}} -> :ok
+        {:failed, {:scriba_replay, _reason, delay}} -> send(source_pid, {:replay, delay})
+      end
     end
 
     :ok
   end
 
-  # Messages reach ack/3 in two shapes: raw from the producer if they failed
-  # before handle_message/3 completed, or wrapped by the Pipeline afterwards.
-  defp extract_event(%Broadway.Message{data: %{event: %Scriba.Event{} = event}}), do: event
-  defp extract_event(%Broadway.Message{data: %Scriba.Event{} = event}), do: event
+  defp sent_event(%Broadway.Message{acknowledger: {_module, _ref, event}}), do: event
 
   ## Internals
+
+  defp emit(events, state) do
+    in_flight = Enum.reduce(events, state.in_flight, &:queue.in/2)
+    {:noreply, Enum.map(events, &to_message(&1, self())), %{state | in_flight: in_flight}}
+  end
+
+  defp advance(state) do
+    with {{:value, event}, rest} <- :queue.out(state.in_flight),
+         true <- MapSet.member?(state.acked, event) do
+      advance(%{
+        state
+        | in_flight: rest,
+          acked: MapSet.delete(state.acked, event),
+          acked_cursor: event.position
+      })
+    else
+      _ -> state
+    end
+  end
+
+  defp handover_key, do: {__MODULE__, hd(Process.get(:"$ancestors"))}
 
   defp to_message(%Scriba.Event{} = event, source_pid) do
     %Broadway.Message{
       data: event,
       # `acknowledger: {module, ack_ref, ack_data}`. ack_ref is the source
-      # pid so ack/3 can route the cursor-advance message back. ack_data
-      # is the event position so the source knows how far to advance.
-      acknowledger: {__MODULE__, source_pid, event.position}
+      # pid so ack/3 can report back to it, ack_data the event itself.
+      acknowledger: {__MODULE__, source_pid, event}
     }
   end
 end

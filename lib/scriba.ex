@@ -170,9 +170,9 @@ defmodule Scriba do
   automatically to the state the projection was in when the Pipeline was
   lost: `:running`, `:paused` or `:halted`.
 
-  `:halted` means a structural commit failure stopped the projection — it is
-  making no progress and needs a human. `:halt_reason` names the cause. This
-  is the field to poll if you want to detect a stopped projection without
+  `:halted` means that something no replay can fix stopped the projection,
+  usually a structural commit failure — it is making no progress and needs a
+  human. `:halt_reason` names the cause. This is the field to poll if you want to detect a stopped projection without
   subscribing to telemetry.
 
   `:watermark` and `:lag_ms` say how far along the projection is and how far
@@ -277,8 +277,8 @@ defmodule Scriba do
           pattern-match this error case as success.
         - `:stopped` — terminal state.
         - `:draining` — stop in progress.
-        - `:halted` — terminal. A structural commit failure stopped the
-          projection; `stop/1` is the way out once the cause is fixed.
+        - `:halted` — terminal. Something no replay can fix stopped the
+          projection, usually a structural commit failure; `stop/1` is the way out once the cause is fixed.
   """
   @spec pause(module() | String.t()) :: :ok | {:error, {:invalid_state, atom()}}
   def pause(module_or_name)

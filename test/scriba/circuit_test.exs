@@ -86,6 +86,29 @@ defmodule Scriba.CircuitTest do
     end
   end
 
+  describe "record_loss/2" do
+    test "halts at the fifth loss in a row", %{projection: name} do
+      assert for(_ <- 1..5, do: Circuit.record_loss(name, 1)) ==
+               [:continue, :continue, :continue, :continue, :halt]
+    end
+
+    test "a commit in between starts the count again", %{projection: name} do
+      for _ <- 1..4, do: Circuit.record_loss(name, 1)
+      Circuit.reset(name, 1)
+
+      assert for(_ <- 1..4, do: Circuit.record_loss(name, 1)) == List.duplicate(:continue, 4)
+    end
+
+    test "clearing the losses leaves the backoff alone", %{projection: name} do
+      for _ <- 1..3, do: Circuit.record_transient(name, 1)
+      for _ <- 1..4, do: Circuit.record_loss(name, 1)
+      Circuit.clear_losses(name, 1)
+
+      assert Circuit.record_loss(name, 1) == :continue
+      assert Circuit.current_delay(name, 1) == 500
+    end
+  end
+
   describe "isolation" do
     test "the two counters do not feed each other", %{projection: name} do
       for _ <- 1..5, do: Circuit.record_transient(name, 1)

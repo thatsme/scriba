@@ -7,22 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `:watermark_status` on `Scriba.Info`, one of `:ok`, `:none`, `:unavailable`
-  or `:not_tracked`. A `nil` `:watermark` used to mean any of three things: the
-  projection has not committed anything yet, the read failed, or there is no
-  repo to read from. `:watermark` and `:lag_ms` are unchanged.
-
-### Changed
-
-- A watermark that cannot be read by the lag timer, or written by
-  `Scriba.Source.Commanded`, is logged when that starts and when it ends: one
-  line at `warning` with the reason, and one at `info` on recovery. The lag
-  timer used to log every failure at `debug`, and the source every failure at
-  `warning`.
-
 ### Fixed
+
+- **Events could be lost silently with a `:buffer_size` above 1.** When an
+  event failed while later events of its stream were already in flight, those
+  could commit first. The stream's cursor then stood past the failed event, so
+  its redelivery was skipped as a duplicate. The event was in neither the read
+  model nor `scriba_dead_letters`, and the projection went on reporting
+  `:running`. Failed commits, a handler that exits, a structural halt and a
+  killed pipeline process all led there.
+
+  **Affected: 0.1.2, the first version to accept `:buffer_size`, up to and
+  including 0.2.2.** It was reproduced on the code of 0.2.2; for the earlier
+  versions it follows from the code. The adapter default of
+  `buffer_size: 1` was not affected. A custom source that sends events before
+  earlier ones are acknowledged is affected whatever its settings.
+
+  After a failure nothing more is now committed until the source has sent
+  everything unacknowledged again. After a halt nothing is committed until the
+  projection is restarted. Events that were lost stay lost: a cursor past them
+  hides them, and only a rebuild brings them back (`REBUILDING.md`).
+
+- A pipeline process that was killed could leave the projection waiting for
+  ever while it reported `:running`. The pipeline is now restarted, with the
+  same backoff as a failed commit.
+
+- A replay that begins with events already committed no longer resets the
+  backoff. Only a batch that moves a cursor does.
 
 - A watermark read or write no longer takes its caller down when the
   connection pool, the repo or a sandbox owner dies while the call is waiting
@@ -38,6 +49,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For a projection given a `:repo` of its own beside a target other than
   `Scriba.Target.Ecto`, it reported no watermark while the lag event carried
   one.
+
+### Added
+
+- `[:scriba, :projection, :batch, :held_back]` — events that were not
+  committed because one before them failed or the projection is halted.
+- `[:scriba, :projection, :pipeline_process_lost]` — a pipeline process died,
+  and the pipeline is being restarted.
+- Three more reasons for `:halted`, in `Scriba.info/2`, telemetry and the log:
+  `{:pipeline_process_lost, reason}` after five losses in a row without a
+  cursor moving, `{:source_did_not_replay, module}`, and
+  `{:unnumbered_message, details}` for a message that did not come from the
+  projection's source.
+- `:watermark_status` on `Scriba.Info`, one of `:ok`, `:none`, `:unavailable`
+  or `:not_tracked`. A `nil` `:watermark` used to mean any of three things: the
+  projection has not committed anything yet, the read failed, or there is no
+  repo to read from. `:watermark` and `:lag_ms` are unchanged.
+
+### Changed
+
+- `Scriba.Source` has a new duty: after a failure a source ends its producer
+  and sends everything unacknowledged again, in order.
+  `Scriba.Source.Commanded` has always done so. A projection on a custom
+  source that does not will halt after its first failure instead of losing
+  events.
+- Messages pushed into a pipeline with `Broadway.push_messages/2` are not
+  committed, and halt the projection.
+- A watermark that cannot be read by the lag timer, or written by
+  `Scriba.Source.Commanded`, is logged when that starts and when it ends: one
+  line at `warning` with the reason, and one at `info` on recovery. The lag
+  timer used to log every failure at `debug`, and the source every failure at
+  `warning`.
 
 ## [0.2.2] - 2026-09-17
 

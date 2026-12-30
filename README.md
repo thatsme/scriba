@@ -250,6 +250,20 @@ Scriba sets no default of its own. Raising the buffer trades memory and
 redelivered-work-after-a-crash for throughput — see
 `Scriba.Source.Commanded` for the full table and the tradeoff.
 
+With a buffer above 1, later events are already in flight when one fails.
+**They do not overtake it.** Nothing more is committed until the event store
+has sent everything unacknowledged again, other streams included, so a larger
+buffer also means more work repeated after a failure. In 0.1.2 to 0.2.2 this
+did not hold, and events could be lost: see the
+[changelog](CHANGELOG.md).
+
+**What is not guaranteed yet is that an event is applied only once.** The
+commit does not compare an event's position with the stored cursor. If a
+commit is still running, or succeeded without the answer arriving, when its
+events are delivered again, they can be applied a second time. This can happen
+with any buffer size. Until then, a handler whose effect must not repeat needs
+protection of its own, such as a unique key on the event id.
+
 Add a migration to your repo for Scriba's tables:
 
 ```elixir
@@ -386,7 +400,7 @@ config, when the source starts.
 
 ### Telemetry
 
-Fifteen events fire — from the Pipeline, the Coordinator, position-cache
+Seventeen events fire — from the Pipeline, the Coordinator, position-cache
 init, and the source. The full surface table is in `Scriba.Telemetry`'s moduledoc
 and in architecture §6.3. Highlights:
 
@@ -401,6 +415,8 @@ and in architecture §6.3. Highlights:
 [:scriba, :source, :standby | :subscribed]
 [:scriba, :projection, :halted]
 [:scriba, :source, :batch, :failed]
+[:scriba, :projection, :batch, :held_back]
+[:scriba, :projection, :pipeline_process_lost]
 ```
 
 `:event :stop` fires once per successful handler invocation —
@@ -416,7 +432,13 @@ deliberately stays stopped, because no replay can fix a missing column.
 Isolated occurrences are normal under transient database trouble; a sustained
 stream of them means no progress.
 
-`[:scriba, :projection, :halted]` is the page. Either the projection hit a
+`[:scriba, :projection, :batch, :held_back]` follows such a failure when
+other events were in flight behind it: they are not committed, and come back
+with the replay. `[:scriba, :projection, :pipeline_process_lost]` means that
+a process of the pipeline died with events in it, and the pipeline is being
+restarted.
+
+`[:scriba, :projection, :halted]` is the page. Usually the projection hit a
 structural failure — a column that doesn't exist, a missing privilege — or
 every attempted write in a batch failed on integrity grounds, which is a
 schema the handler no longer matches. Both stop on purpose, because
@@ -424,7 +446,10 @@ replaying would loop forever and dead-lettering would destroy a batch over a
 fixable deploy-ordering mistake. Nothing is lost; nothing proceeds either.
 The `failure` metadata carries a SQLSTATE label when the cause is a
 `Postgrex.Error`, and otherwise names what it was — a constraint, or
-`{:integrity_wipeout, n}`.
+`{:integrity_wipeout, n}`. Three rarer causes have nothing to do with the
+schema: a pipeline process that died five times in a row without progress, a
+custom source that did not send its events again after a failure, and a
+message that did not come from the source at all.
 
 Scriba attaches no handlers of its own — it emits and gets out of the
 way, so it never competes with your observability stack. You write your
@@ -522,7 +547,8 @@ exhaustion, cancelled query). Nothing in the batch is acknowledged —
 including the events that succeeded, because event-store acks are
 prefix-acks and cannot express a gap. The source stops its producer, the
 subscription rewinds to its last durable checkpoint, and the batch is
-redelivered. Source-side dedup filters whatever did commit.
+redelivered. Source-side dedup filters whatever did commit. Events that were
+in flight behind the batch are held back until then, whatever their stream.
 
 **Integrity** (unique violation, NOT NULL, foreign key, check constraint,
 numeric overflow). Deterministic and specific to one event, so replaying
@@ -536,10 +562,10 @@ anything Scriba cannot classify). Neither response is safe —
 dead-lettering would destroy a batch over a fixable deploy-ordering
 mistake, replaying would loop forever — so the projection **halts** and
 says so via `[:scriba, :projection, :halted]` and a log line naming the
-SQLSTATE. Nothing in the halting batch is acknowledged, so nothing is lost;
-work the per-event pass had already committed before it reached the
-offending event stands, and dedup filters it on redelivery. It resumes when
-you fix the cause and restart the projection.
+SQLSTATE. Nothing in the halting batch is acknowledged and nothing after it is
+committed, so nothing is lost; work the per-event pass had already committed
+before it reached the offending event stands, and dedup filters it on
+redelivery. It resumes when you fix the cause and restart the projection.
 
 **Multi failures do not retry through the per-event retry policy.**
 The retry layer wraps the handler call, not the Multi commit. If
@@ -548,20 +574,31 @@ level — not for individual events to retry-then-dead-letter against
 a sick database.
 
 Per-stream ordering survives all three: in the per-event pass a stream
-stops at its first unresolved event rather than skipping past it.
+stops at its first unresolved event rather than skipping past it, and no
+later batch commits before the event has been delivered again.
 
-> **Verification status.** The replay path — the source refusing to
-> acknowledge, killing its producer, rewinding the subscription, backing off
-> and redelivering — is exercised by the suite through the `Scriba.Test.Source`
-> double, which requeues failed messages in position order, but **not against a
-> real event store**: conservation across a database outage
-> (`events delivered == read-model rows + dead letters + skipped`) is
-> unverified there. Of the failure classification, `:integrity` and
-> `:structural` are verified against real Postgres
+> **Verification status.** That no event is lost when one fails with others
+> in flight is tested with real commits to Postgres and `Scriba.Source.Commanded`,
+> on an in-memory event store that follows the delivery rules of a persistent
+> subscription: for every kind of failure above, exits, and killed pipeline
+> processes, also in random combinations
+> (`test/property_db/commit_order_after_failure_test.exs`,
+> `test/property_db/recovery_after_failure_test.exs`). **Against a real event
+> store only one case is tested**: a single transient commit failure with
+> `buffer_size: 500` (`bench/test/commit_order_after_failure_test.exs`). An
+> outage of the event store itself is not tested. `:integrity` and
+> `:structural` are verified with errors that Postgres raised
 > (`test/property_db/e3_fault_injection_test.exs`); `:transient` is covered by
-> unit tests against constructed `Postgrex.Error` structs, including the
-> `57P01` a `docker stop` emits.
+> constructed errors, including the `57P01` a `docker stop` emits.
 
+### A pipeline process dies
+
+Killed from outside, or by a handler that takes its own process down. The
+events it held are gone from memory but not acknowledged, so the pipeline is
+restarted, with the same backoff as a failed commit, and the event store sends
+them again. An event whose handler kills the process every time would repeat
+this for ever; after five losses in a row without a cursor moving, the
+projection halts with `{:pipeline_process_lost, reason}`.
 
 ### Source redelivers events the projection has already committed
 

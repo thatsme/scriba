@@ -6,7 +6,11 @@ defmodule Scriba.Test.PropertyDbHelpers do
   Compiled into the `:test` env only (under `test/support/`).
   """
 
+  import Ecto.Query, only: [from: 2]
+
   alias Ecto.Adapters.SQL.Sandbox
+  alias Scriba.Position
+  alias Scriba.Test.AppliedEvent
   alias Scriba.Test.Repo
 
   @doc """
@@ -221,5 +225,128 @@ defmodule Scriba.Test.PropertyDbHelpers do
         returns.
         """
     end
+  end
+
+  @doc """
+  Delivers `events` to a running projection as the source would, and waits
+  until every one of them has been acknowledged or failed.
+
+  Returns `{acknowledged, failed}` as lists of event ids. The messages enter
+  through `Broadway.push_messages/2`, numbered as the producer would number
+  them, so they take the same route as any other: dedup, handler, batch,
+  commit. Each call is a delivery of its own, as after a replay. Unlike
+  messages from `Scriba.Test.Source`, failed ones are reported to the caller
+  and not sent again.
+  """
+  @spec deliver(String.t(), [Scriba.Event.t()], pos_integer()) :: {[String.t()], [String.t()]}
+  def deliver(name, events, timeout_ms \\ 10_000) do
+    ref = make_ref()
+    pipeline = {:via, Registry, {Scriba.Registry, {:pipeline, name, 1}}}
+    [%{concurrency: parallelism}] = Broadway.topology(pipeline)[:processors]
+
+    # The numbering lives in the sending process; without it, a new one begins.
+    Process.delete(Scriba.Delivery)
+
+    messages =
+      for event <- events do
+        Scriba.Delivery.stamp(
+          %Broadway.Message{
+            data: event,
+            acknowledger: Broadway.CallerAcknowledger.init({self(), ref}, :ignored)
+          },
+          projection: {name, 1, parallelism}
+        )
+      end
+
+    :ok = Broadway.push_messages(pipeline, messages)
+
+    await_acks(ref, length(events), {[], []}, timeout_ms)
+  end
+
+  defp await_acks(_ref, 0, acks, _timeout_ms), do: acks
+
+  defp await_acks(ref, remaining, {ok, failed}, timeout_ms) do
+    receive do
+      {:ack, ^ref, successful, unsuccessful} ->
+        acks = {ok ++ event_ids(successful), failed ++ event_ids(unsuccessful)}
+        await_acks(ref, remaining - length(successful) - length(unsuccessful), acks, timeout_ms)
+    after
+      timeout_ms ->
+        raise "timed out with #{remaining} delivered events neither acknowledged nor failed"
+    end
+  end
+
+  defp event_ids(messages) do
+    Enum.map(messages, fn
+      %{data: %{event: event}} -> event.id
+      %{data: %Scriba.Event{} = event} -> event.id
+    end)
+  end
+
+  @doc """
+  Forces the cached cursor of one stream, bypassing the forward-only rule of
+  `Scriba.Position.cache_put/4`. `:empty` removes the entry.
+  """
+  @spec force_cache(String.t(), String.t(), non_neg_integer() | :empty) :: true
+  def force_cache(name, stream_id, :empty),
+    do: :ets.delete(Position.cache_table(), {name, 1, stream_id})
+
+  def force_cache(name, stream_id, position),
+    do: :ets.insert(Position.cache_table(), {{name, 1, stream_id}, position})
+
+  @doc """
+  How many times each event was applied, as `%{event_id => count}`, for events
+  whose id starts with `<name>-`. Reads `Scriba.Test.AppliedEvent`.
+  """
+  @spec applications(module(), String.t()) :: %{String.t() => pos_integer()}
+  def applications(repo \\ Repo, name) do
+    from(a in AppliedEvent,
+      where: like(a.event_id, ^"#{name}-%"),
+      group_by: a.event_id,
+      select: {a.event_id, count(a.id)}
+    )
+    |> repo.all()
+    |> Map.new()
+  end
+
+  @doc "The stored cursors of a projection, as `%{stream_id => position}`."
+  @spec stored_cursors(module(), String.t()) :: %{String.t() => non_neg_integer()}
+  def stored_cursors(repo \\ Repo, name) do
+    from(p in "scriba_positions",
+      where: p.projection_name == ^name,
+      select: {p.stream_id, p.position}
+    )
+    |> repo.all()
+    |> Map.new()
+  end
+
+  @doc """
+  A projection name that no earlier run has used. `System.unique_integer/1`
+  restarts with the VM, and rows committed outside the sandbox can outlive a
+  run that was killed.
+  """
+  @spec unique_name(String.t()) :: String.t()
+  def unique_name(prefix) do
+    prefix <> "-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+  end
+
+  @doc """
+  Deletes what a projection committed outside the sandbox: its rows in
+  Scriba's tables, and the `Scriba.Test.AppliedEvent` and
+  `Scriba.Test.ReadModel` rows whose event id starts with `<name>-`.
+  """
+  @spec delete_committed_rows(String.t()) :: :ok
+  def delete_committed_rows(name) do
+    Sandbox.unboxed_run(Repo, fn ->
+      for table <- ~w(scriba_positions scriba_dead_letters scriba_watermarks) do
+        Repo.query!("DELETE FROM #{table} WHERE projection_name = $1", [name])
+      end
+
+      for table <- ~w(test_applied_events test_read_models) do
+        Repo.query!("DELETE FROM #{table} WHERE event_id LIKE $1", [name <> "-%"])
+      end
+    end)
+
+    :ok
   end
 end

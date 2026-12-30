@@ -24,7 +24,9 @@ defmodule Scriba.Telemetry do
   | `[:scriba, :source, :subscribed]` | the source, when it acquires the subscription | `attempts` | `subscription` |
   | `[:scriba, :source, :batch, :failed]` | the source's acknowledger (a batch failed to commit; nothing was acknowledged) | `count` | `subscription`, `reason` |
   | `[:scriba, :projection, :lag]` | `Scriba.Projection.Coordinator`, on a timer (`:lag_interval`, default 5s; `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
-  | `[:scriba, :projection, :halted]` | the Pipeline (structural commit failure; the projection has stopped making progress) | `system_time` | `projection`, `reason`, `failure` (SQLSTATE label) |
+  | `[:scriba, :projection, :halted]` | the Pipeline or the Coordinator (the projection has stopped making progress; see below for the causes) | `system_time` | `projection`, `reason`, `failure` (a SQLSTATE label, or a description of the cause) |
+  | `[:scriba, :projection, :batch, :held_back]` | the Pipeline (events not committed because one before them failed, or the projection is halted) | `count` | `projection`, `reason` (`:replay` or `:halted`) |
+  | `[:scriba, :projection, :pipeline_process_lost]` | the Coordinator (a processor, the batcher or the batch processor died with no failure reported before; the pipeline is being restarted) | `system_time`, `restart_in_ms` | `projection`, `reason` (the exit reason) |
 
   `projection` is `%{name: String.t(), version: pos_integer()}`. `event_type`
   is `event.type` (source-adapter-supplied). `duration` is monotonic-time
@@ -41,10 +43,11 @@ defmodule Scriba.Telemetry do
       pipeline because that is where the consequence lands: the producer stops
       so the subscription rewinds and redelivers. Isolated occurrences are
       normal under transient database trouble. **A sustained stream of them
-      means no progress.** See `Scriba.BatchCommitError`.
+      means no progress.** See `Scriba.BatchCommitError`. One failure is one
+      event, however many batches were in flight behind it.
 
     * `[:scriba, :projection, :halted]` — the projection has stopped making
-      progress, for one of two reasons. Either a batch failed with a
+      progress, usually for one of two reasons. Either a batch failed with a
       *structural* error (`Scriba.Failure` classifies SQLSTATE class 42 and
       anything unrecognised this way) — the schema or permissions do not
       match the code — or **every** attempted write in a batch failed on
@@ -55,6 +58,26 @@ defmodule Scriba.Telemetry do
       projection deliberately stops. **This one is a page, not a warning.** Nothing is
       lost — no event is acknowledged and no cursor moves — but nothing
       proceeds either until someone fixes the cause and restarts.
+
+      Three other causes have a `reason` of their own:
+      `{:pipeline_process_lost, exit_reason}`, a pipeline process that died
+      five times in a row with no cursor moved in between;
+      `{:source_did_not_replay, module}`, a source that breaks the duty
+      described in `Scriba.Source`; and `{:unnumbered_message, details}`, a
+      message that did not come from the source.
+
+  Two more events belong to a failure without being one:
+
+    * `[:scriba, :projection, :batch, :held_back]` — events that were in
+      flight behind a failure. They are not committed, so that they cannot
+      overtake it, and come back with the replay. With `reason: :halted` they
+      arrived after a halt and come back when the projection is restarted.
+      The same event can be held back more than once.
+
+    * `[:scriba, :projection, :pipeline_process_lost]` — a process of the
+      pipeline died and took events with it. The pipeline is restarted after
+      `restart_in_ms`, and the source sends them again. If a failure had been
+      reported for the same delivery, this event is not emitted.
 
   An isolated `:integrity` commit failure reaches neither event: the
   pipeline's per-event fallback records it in `scriba_dead_letters` with
