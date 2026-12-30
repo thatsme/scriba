@@ -744,12 +744,27 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
 
   # Some faults halt the projection, and a person would then start it again.
   defp settle_restarting(name, count, restarts) do
+    # The status is read once. It can leave `:halted` for a moment, when a
+    # process was lost along with the halt and the pipeline is replaced.
+    test = self()
+
     H.wait_until(
-      fn -> BufferedEventStore.checkpoint(App, name) == count or status(name) == :halted end,
+      fn ->
+        halted? = status(name) == :halted
+        if halted?, do: send(test, {:halted, name})
+        halted? or BufferedEventStore.checkpoint(App, name) == count
+      end,
       20_000
     )
 
-    if status(name) == :halted and restarts > 0 do
+    halted? =
+      receive do
+        {:halted, ^name} -> true
+      after
+        0 -> false
+      end
+
+    if halted? and restarts > 0 do
       restart_projection(name)
       settle_restarting(name, count, restarts - 1)
     else
@@ -862,11 +877,18 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   defp fault_that_kills(_name, "Processor" <> _),
     do: {:handler, fn -> Process.exit(self(), :kill) end}
 
+  # Once. If another event of the batch fails on integrity grounds, each event
+  # is committed again by itself, and this one runs a second time: its process
+  # is dead by then, and may not have been replaced.
   defp fault_that_kills(name, process) do
+    happened = :atomics.new(1, [])
+
     fn ->
-      [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, process})
-      Process.exit(pid, :kill)
-      if pid != self(), do: Process.sleep(50)
+      if :atomics.exchange(happened, 1, 1) == 0 do
+        [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, process})
+        Process.exit(pid, :kill)
+        if pid != self(), do: Process.sleep(50)
+      end
     end
   end
 
