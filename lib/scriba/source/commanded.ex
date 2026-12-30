@@ -138,7 +138,7 @@ defmodule Scriba.Source.Commanded do
   sharp edge.
 
   The cleaner alternative — unsubscribe on pause, re-subscribe on
-  resume from the current cursor — is v0.5 hardening territory and
+  resume from the current cursor — is v0.6 hardening territory and
   changes EventStore subscription state in non-trivial ways. Out of
   scope for now.
   """

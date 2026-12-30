@@ -62,7 +62,7 @@ defmodule Scriba.Source do
       pause, bounded by however many events the upstream produces in the
       pause window. This is a documented sharp edge. The
       cleaner alternative — unsubscribe on pause, re-subscribe on resume
-      from the current cursor — is v0.5 hardening territory.
+      from the current cursor — is v0.6 hardening territory.
 
   A pause lives in the producer, not in the Coordinator, so a Pipeline that
   dies while the projection is paused would otherwise come back emitting: its

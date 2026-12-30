@@ -50,7 +50,7 @@ defmodule Scriba.Info do
   rough "how far behind is the laggard" figure. It reads **too high** in two
   ways: the cache preloads at most 10,000 streams, and streams this
   projection has never written to contribute nothing at all. Do not resume a
-  replica from it. A real replay point is v0.3 work and needs an uncapped
+  replica from it. A real replay point is v0.4 work and needs an uncapped
   `MIN(position)` aggregate against Postgres.
 
   ## `:watermark` and `:lag_ms` — how far along, and how far behind

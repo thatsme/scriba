@@ -40,7 +40,7 @@ and cut over in place. No read-model rebuild, no maintenance window.
 
 ## Status
 
-**v0.2.** The architectural contract is frozen
+**v0.3.** The architectural contract is frozen
 ([`SCRIBA_ARCHITECTURE.md`](SCRIBA_ARCHITECTURE.md)) and the operational
 primitives — telemetry, dead-letter routing and inspection, retry policy,
 real pause/resume, lag reporting, multi-node standby — are in place.
@@ -52,16 +52,21 @@ real event store. Effectively-once under injected crash schedules is
 enforced structurally rather than by a property test — see architecture
 §10.
 
+0.3.0 repairs a silent loss of events that affected 0.1.2 to 0.2.2 with a
+`:buffer_size` above 1; the [changelog](CHANGELOG.md) says what to do about it.
+Still open: an event can be applied twice, see "Catch-up throughput depends on
+`:buffer_size`" below.
+
 What's deliberately out of scope:
 
 - A LiveView dashboard. `broadway_dashboard` already renders Scriba
   projections — see "Seeing a projection in LiveDashboard" below.
 - Throughput metrics of Scriba's own — Broadway's batch telemetry and the
   per-event `:stop` events already carry the rate.
-- Online rebuild / shadow targets / atomic swap (v0.3).
+- Online rebuild / shadow targets / atomic swap (v0.4).
 - Sources other than Commanded; targets other than Ecto/Postgres
-  (v0.4).
-- Multi-target fan-out (v0.4).
+  (v0.5).
+- Multi-target fan-out (v0.5).
 
 See [`SCRIBA_ARCHITECTURE.md`](SCRIBA_ARCHITECTURE.md) §2 for the full
 in-scope / out-of-scope split.
@@ -196,7 +201,7 @@ with `handle/2` clauses, which is very close to what you already have.
 ```elixir
 defp deps do
   [
-    {:scriba, "~> 0.2"},
+    {:scriba, "~> 0.3"},
 
     # Optional — needed only if you use Scriba.Source.Commanded,
     # which is the only source that ships today.
@@ -889,6 +894,22 @@ additive.
 
 0.2.0 adds a table (`scriba_watermarks`), so upgrading from 0.1.x means one
 migration — `Scriba.Migrations.up(from: 1)`. Nothing else breaks.
+
+0.3.0 needs no migration when upgrading from 0.2.x. What changes:
+
+- `Scriba.Info` has a new field, `:watermark_status`, which says why there is
+  no watermark.
+- There are two new telemetry events, `[:scriba, :projection, :batch,
+  :held_back]` and `[:scriba, :projection, :pipeline_process_lost]`.
+- A projection can halt for three more reasons: `{:pipeline_process_lost,
+  reason}`, `{:source_did_not_replay, module}` and `{:unnumbered_message,
+  details}`.
+- **A custom source has a new duty.** After a failure it has to end its
+  producer and send everything unacknowledged again, in order; see
+  `Scriba.Source`. A projection on a source that does not halts after its first
+  failure. `Scriba.Source.Commanded` already does this.
+- **Messages pushed into a pipeline with `Broadway.push_messages/2` are not
+  committed,** and halt the projection.
 
 `Scriba.Target` and `Scriba.Source` behaviours are not frozen, and will
 widen if other sources or targets are built. Custom adapter authors should

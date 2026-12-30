@@ -58,7 +58,7 @@ goes wrong."*
   an event of its own — Broadway's batch telemetry and the per-event `:stop`
   events already carry the rate, and a second number could disagree with
   them.
-- Online rebuild, shadow targets, swap (v0.3)
+- Online rebuild, shadow targets, swap (v0.4)
 - Sources whose position is not a global, monotonic integer. Dedup, cursor
   monotonicity, the watermark and `:start_from` all rest on `:position`
   ordering (`Scriba.Event`); a store with commit/prepare pairs or a vector
@@ -70,8 +70,8 @@ goes wrong."*
   implementation's assumptions — which is how the acknowledgement defect
   fixed in 0.1.3 survived a green suite. Another adapter gets built when
   someone needs one, with them.
-- Multi-target fan-out (v0.4)
-- Backpressure tuning knobs beyond Broadway defaults (v0.5). Note: since
+- Multi-target fan-out (v0.5)
+- Backpressure tuning knobs beyond Broadway defaults (v0.6). Note: since
   0.1.2 the source forwards `:buffer_size`, `:concurrency_limit` and
   `:partition_by` to the event store subscription. That is pass-through to
   the adapter, not a knob Scriba implements, and it was added because the
@@ -1301,7 +1301,7 @@ are non-negotiable architectural commitments:
 - "Helpful" defaults that hide important failure modes (e.g. silent
   retry forever, swallowed exceptions, magic position recovery).
 - Premature performance optimization. Correctness first; the
-  benchmarks happen in v0.5.
+  benchmarks happen in v0.6.
 - Compile-time projection registration. Projections are added at
   runtime via `start_projection/1`. The application supervisor knows
   nothing about user projections.

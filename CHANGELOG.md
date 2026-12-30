@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+Repairs a silent loss of events, and keeps a projection running when its
+watermark cannot be read or written. No migration is needed. A custom source
+has a new duty after a failure, which is why this is not a patch release.
+
+An event can still be applied twice: the commit does not compare its position
+with the stored cursor. See the README.
+
 ### Fixed
 
 - **Events could be lost silently with a `:buffer_size` above 1.** When an

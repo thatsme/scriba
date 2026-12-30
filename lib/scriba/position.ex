@@ -335,12 +335,12 @@ defmodule Scriba.Position do
   # has a committed row and there are fewer than @preload_cap of them.
   #
   # Publishing it at 0.1.0 would put it in HexDocs for someone to build the
-  # v0.3 replica-resume path on, and removing it afterwards would be a
+  # v0.4 replica-resume path on, and removing it afterwards would be a
   # breaking change. Keeping it internal now and promoting it later is purely
   # additive. Given it cannot currently keep the promise its name makes, only
   # one of those directions stays open.
   #
-  # When v0.3 needs a real replay point it should be an uncapped
+  # When v0.4 needs a real replay point it should be an uncapped
   # MIN(position) aggregate against Postgres, which the
   # (projection_name, projection_version) index already supports.
   @doc false

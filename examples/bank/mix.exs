@@ -22,7 +22,7 @@ defmodule Bank.MixProject do
   defp deps do
     [
       # Scriba via path while iterating in-repo. Post-publish users would
-      # use {:scriba, "~> 0.1.0"} from Hex.
+      # use {:scriba, "~> 0.3"} from Hex.
       {:scriba, path: "../.."},
       {:commanded, "~> 1.4"},
       {:ecto_sql, "~> 3.11"},

@@ -946,7 +946,7 @@ defmodule Scriba.Projection.Pipeline do
   #
   # Asking the target rather than whitelisting §4.2 here is deliberate. The
   # six shapes are Scriba.Target.Ecto's vocabulary, not the engine's —
-  # Scriba.Target.Test accepts any non-:skip result, and v0.4 targets will
+  # Scriba.Target.Test accepts any non-:skip result, and v0.5 targets will
   # define their own. A whitelist in the Pipeline would foreclose that.
   #
   # Why this check exists at all: without it a malformed return reaches
