@@ -264,6 +264,11 @@ events are delivered again, they can be applied a second time. This can happen
 with any buffer size. Until then, a handler whose effect must not repeat needs
 protection of its own, such as a unique key on the event id.
 
+A unique key has a price. It keeps the row single, but when an event is
+delivered again after its commit had succeeded, the second insert fails: the
+event goes to `scriba_dead_letters` although it was applied. If every write in
+a batch of several events fails that way, the projection halts.
+
 Add a migration to your repo for Scriba's tables:
 
 ```elixir

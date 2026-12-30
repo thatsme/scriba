@@ -1,15 +1,18 @@
-defmodule Scriba.Acceptance.WatermarkStatusTest do
+defmodule Scriba.WatermarkStatusTest do
   @moduledoc """
-  Acceptance tests for brief 005, written by the architect without sight of
-  `lib/`.
+  `Scriba.info/2` says why there is no watermark to report.
 
-  `Scriba.info/2` has to say which of three things is true about the
-  watermark: it was read, there is none yet, or it could not be read. Two
-  of those were both `nil` before, and a caller could not tell a projection
-  that has not started from one whose database is gone.
+  A `nil` watermark used to mean any of several things. `:watermark_status`
+  tells them apart: the watermark was read (`:ok`), nothing is recorded yet
+  (`:none`), the read failed (`:unavailable`), or the projection has no repo
+  to read one from (`:not_tracked`).
 
-  The harness is the one from `watermark_unavailable_test.exs`: a
-  Coordinator alone, with a stand-in repo, and no database.
+  Covered here, without a database: `:unavailable` for a read that exits and
+  for one that raises, and `:none`. `:ok` needs a real row and is in
+  `test/property_db/info_watermark_test.exs`; `:not_tracked` is in
+  `watermark_unavailable_test.exs`.
+
+  The harness is a Coordinator alone, with a stand-in repo.
   """
 
   use ExUnit.Case, async: true
@@ -74,13 +77,16 @@ defmodule Scriba.Acceptance.WatermarkStatusTest do
           assert info.lag_ms == nil
         end)
 
-      refute log =~ "could not read the watermark"
+      refute log =~ "watermark for #{name}"
     end
   end
 
   describe "logging from info/2" do
     # The return value carries the fact. A caller that polls info/2 during
     # an outage must not get a warning per call on top of it.
+    #
+    # The assertion names this test's own projection, because the capture
+    # sees every process and other tests log about theirs.
     test "an unavailable watermark is not logged at info or above" do
       name = start_coordinator(ExitingRepo)
 
@@ -89,13 +95,13 @@ defmodule Scriba.Acceptance.WatermarkStatusTest do
           assert {:ok, %{watermark_status: :unavailable}} = Scriba.info(name, 1)
         end)
 
-      refute log =~ "watermark"
+      refute log =~ "watermark for #{name}"
     end
   end
 
   # The Coordinator alone, with no Pipeline, so it stays in :initializing.
-  # `repo: nil` keeps startup away from the database; info/2 resolves the
-  # repo from the target.
+  # `repo: nil` keeps startup away from the database; info/2 then falls back
+  # to the repo in the target.
   defp start_coordinator(repo) do
     name = "wm-status-#{System.unique_integer([:positive])}"
 

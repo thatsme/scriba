@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   projection is restarted. Events that were lost stay lost: a cursor past them
   hides them, and only a rebuild brings them back (`REBUILDING.md`).
 
+  **What to do.** Scriba's tables cannot show whether events were lost. If a
+  projection ran on 0.1.2 to 0.2.2 with a `:buffer_size` above 1, only a
+  rebuild makes certain that its read model is complete.
+
 - A pipeline process that was killed could leave the projection waiting for
   ever while it reported `:running`. The pipeline is now restarted, with the
   same backoff as a failed commit.
