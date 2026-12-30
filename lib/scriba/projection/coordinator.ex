@@ -121,9 +121,25 @@ defmodule Scriba.Projection.Coordinator do
     :gen_statem.cast(via_tuple(name, version), {:expect_replay, producer, delay})
   end
 
-  @doc "Tells the Coordinator which processes of `pipeline` hold events."
-  def watch_workers(name, version, pipeline, workers) do
-    :gen_statem.cast(via_tuple(name, version), {:watch_workers, pipeline, workers})
+  @doc """
+  Tells the Coordinator which processes of `pipeline` hold events. It monitors
+  them, and then sets `flag` to let them call handlers.
+  """
+  def watch_workers(name, version, pipeline, workers, flag) do
+    :gen_statem.cast(via_tuple(name, version), {:watch_workers, pipeline, workers, flag})
+  end
+
+  @doc "Answers the workers that wait for `flag`: `:watched`, or `:refused`."
+  def release_workers(flag, :watched), do: :atomics.put(flag, 1, 1)
+  def release_workers(flag, :refused), do: :atomics.put(flag, 1, 2)
+
+  @doc "What `release_workers/2` answered, or `:not_yet`."
+  def workers_released(flag) do
+    case :atomics.get(flag, 1) do
+      0 -> :not_yet
+      1 -> :watched
+      2 -> :refused
+    end
   end
 
   def pause(name, version), do: :gen_statem.call(via_tuple(name, version), :pause)
@@ -368,7 +384,10 @@ defmodule Scriba.Projection.Coordinator do
         %{pipeline_ref: ref} = data
       )
       when state in [:running, :paused, :halted] do
-    data = if data.workers_of == pid, do: demonitor_workers(data), else: data
+    data =
+      if data.workers_of == pid,
+        do: %{demonitor_workers(data) | workers_of: pid},
+        else: data
 
     {:next_state, :initializing,
      %{data | pipeline_pid: nil, pipeline_ref: nil, ready_state: state},
@@ -382,9 +401,11 @@ defmodule Scriba.Projection.Coordinator do
   # after them is held back, and if nothing does, the projection waits for
   # ever. So the whole Pipeline is replaced, which makes the source start over
   # from what it last had acknowledged.
-  def handle_event(:cast, {:watch_workers, pipeline, workers}, _state, data) do
+  def handle_event(:cast, {:watch_workers, pipeline, workers, flag}, _state, data) do
     data = demonitor_workers(data)
     refs = Map.new(workers, &{Process.monitor(&1), &1})
+    # Only now may a handler run: whatever it does to its process is seen.
+    release_workers(flag, :watched)
     {:keep_state, %{data | workers_of: pipeline, worker_refs: refs}}
   end
 
@@ -398,7 +419,7 @@ defmodule Scriba.Projection.Coordinator do
           Process.send_after(self(), {:replace_pipeline, data.workers_of}, @worker_down_settle)
           {reason, Delivery.last(data.name, data.version)}
 
-        {:shutdown, delivery} ->
+        {first, delivery} when first in [:shutdown, :noproc] ->
           {reason, delivery}
 
         already_known ->
@@ -627,10 +648,14 @@ defmodule Scriba.Projection.Coordinator do
   # `:shutdown` alone is Broadway restarting its own processes, which it does
   # when a producer was replaced three times within a second. The producer went
   # with them, so the source has started over and no event is stranded.
-  defp count_loss(:shutdown, _data), do: :continue
+  #
+  # `:noproc` is a process that was gone before it was monitored. No handler ran
+  # before that, so no event was lost with it either. Its replacement is not
+  # watched, which is why the Pipeline is replaced all the same.
+  defp count_loss(reason, _data) when reason in [:shutdown, :noproc], do: :continue
   defp count_loss(_reason, data), do: Circuit.record_loss(data.name, data.version)
 
-  defp restart_delay(:shutdown, _found_first?, _data), do: 0
+  defp restart_delay(reason, _found_first?, _data) when reason in [:shutdown, :noproc], do: 0
 
   # A failure ended the delivery before the process was found dead. It has been
   # reported, and its backoff step taken.
@@ -742,7 +767,11 @@ defmodule Scriba.Projection.Coordinator do
     # We need BOTH the Pipeline supervisor pid AND the Broadway producer
     # registered. The producer is what pause/resume signals go to; without
     # it, transitioning to :running would be a lie.
+    #
+    # And its workers have to be watched. Until then no handler runs, and a
+    # Pipeline stopped at that point would wait for handlers that wait for us.
     with [{pid, _}] <- Registry.lookup(Scriba.Registry, {:pipeline, data.name, data.version}),
+         true <- data.workers_of == pid,
          producer_pid when is_pid(producer_pid) <-
            Pipeline.get_producer_pid(data.name, data.version) do
       _ = producer_pid

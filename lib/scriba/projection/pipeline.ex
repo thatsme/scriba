@@ -17,10 +17,6 @@ defmodule Scriba.Projection.Pipeline do
   # available if a user bumps max_attempts to 4 without overriding backoff.
   @default_retry %{max_attempts: 3, backoff: [100, 1000, 10_000]}
 
-  # The states of the `:watched` flag in the context; 0 is "not yet known".
-  @watched 1
-  @refused 2
-
   def start_link(opts) do
     name = Keyword.fetch!(opts, :name)
     version = Keyword.fetch!(opts, :version)
@@ -57,7 +53,7 @@ defmodule Scriba.Projection.Pipeline do
         projection: %{name: name, version: version}
       )
 
-    # Set once every worker is watched; see await_watched/1.
+    # Set by the Coordinator once it watches every worker; see await_watched/1.
     watched = :atomics.new(1, [])
 
     __MODULE__
@@ -102,16 +98,19 @@ defmodule Scriba.Projection.Pipeline do
   #
   # One that is not watched could take events with it unnoticed, so a Pipeline
   # whose workers are not exactly the expected ones does not start.
+  #
+  # A message, not a call: this runs in the projection's supervisor, and the
+  # Coordinator may be waiting for that same supervisor to stop a Pipeline. It
+  # is the first handler that waits for the answer, not the start.
   defp watch_workers({:ok, pid}, name, version, parallelism, watched) do
     workers = find_workers(via_tuple(name, version))
     expected = parallelism + 2
 
     if length(workers) == expected do
-      Coordinator.watch_workers(name, version, pid, workers)
-      :atomics.put(watched, 1, @watched)
+      Coordinator.watch_workers(name, version, pid, workers, watched)
       {:ok, pid}
     else
-      :atomics.put(watched, 1, @refused)
+      Coordinator.release_workers(watched, :refused)
       Process.unlink(pid)
       Broadway.stop(pid, :shutdown, :infinity)
       {:error, {:unexpected_pipeline_workers, expected: expected, found: length(workers)}}
@@ -231,7 +230,7 @@ defmodule Scriba.Projection.Pipeline do
 
   @impl Broadway
   def handle_message(_processor, %Message{data: %Scriba.Event{} = event} = msg, ctx) do
-    if await_watched(ctx.watched) and Delivery.live?(msg, current_delivery(ctx)) do
+    if await_watched(ctx) and Delivery.live?(msg, current_delivery(ctx)) do
       handle_event(event, msg, ctx)
     else
       # Behind a failure. Passed on rather than failed here, so that the batch
@@ -241,19 +240,27 @@ defmodule Scriba.Projection.Pipeline do
   end
 
   # Events arrive while the Pipeline is still starting. A handler that kills its
-  # process must not run before somebody would notice, so the first ones wait
-  # the moment it takes. False if the Pipeline is not going to start.
-  defp await_watched(watched) do
-    case :atomics.get(watched, 1) do
-      @watched ->
+  # process must not run before the Coordinator would see it die, so the first
+  # ones wait until it says so. That is a moment, or as long as the Coordinator
+  # is busy.
+  #
+  # False if there is nothing to wait for: the Pipeline was refused, or the
+  # Coordinator is gone and is about to take this Pipeline with it.
+  defp await_watched(%{watched: watched, projection: %{name: name, version: version}} = ctx) do
+    case Coordinator.workers_released(watched) do
+      :watched ->
         true
 
-      @refused ->
+      :refused ->
         false
 
-      _not_yet ->
-        Process.sleep(1)
-        await_watched(watched)
+      :not_yet ->
+        if GenServer.whereis(Coordinator.via_tuple(name, version)) do
+          Process.sleep(1)
+          await_watched(ctx)
+        else
+          false
+        end
     end
   end
 
