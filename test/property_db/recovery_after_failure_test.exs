@@ -883,13 +883,13 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   defp fault_that_kills(name, process) do
     happened = :atomics.new(1, [])
 
-    fn ->
-      if :atomics.exchange(happened, 1, 1) == 0 do
-        [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, process})
-        Process.exit(pid, :kill)
-        if pid != self(), do: Process.sleep(50)
-      end
-    end
+    fn -> if :atomics.exchange(happened, 1, 1) == 0, do: kill_and_wait(name, process) end
+  end
+
+  defp kill_and_wait(name, process) do
+    [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, process})
+    Process.exit(pid, :kill)
+    if pid != self(), do: Process.sleep(50)
   end
 
   # The event kills the processor the first `times` times it is handled.
