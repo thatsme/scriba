@@ -26,15 +26,22 @@ defmodule Scriba.Watermark do
 
   Writes are also throttled — a projection committing thousands of events a
   second does not need thousands of watermark rows a second — so the stored
-  value trails the in-memory one by up to `Scriba.Source.Commanded`'s write
-  interval even while everything is healthy.
+  value trails the acknowledged one by up to a second even while everything is
+  healthy.
 
-  ## It is never waited for
+  ## Nothing waits for it
 
-  A write or a read can wait for as long as the database makes it wait. The
-  producer and the Coordinator decide about replays, losses and halts, and a
-  decision that comes late can be a wrong one. Neither of them does this work
-  itself: each hands it to a process that does one operation and ends.
+  A write or a read can take as long as the database makes it take. The
+  source's producer and the Coordinator decide about replays, losses and halts,
+  and a decision that comes late can be a wrong one. Each projection therefore
+  has one process for its watermark, supervised next to them. The producer
+  sends it the position and goes on; that process writes it, and reads it again
+  for `[:scriba, :projection, :lag]`.
+
+  A position sent while that process is being restarted is lost, and so is one
+  whose write failed. The stored watermark then stays behind until the next
+  event is acknowledged. `watermark_status: :ok` in `Scriba.info/2` therefore
+  says that the watermark was read, not that it is current.
 
   ## occurred_at
 
@@ -103,85 +110,6 @@ defmodule Scriba.Watermark do
         %{position: position, occurred_at: as_utc(occurred_at)}
     end
   end
-
-  @table __MODULE__.Table
-
-  # Far longer than a connection takes to be refused, and a statement to time
-  # out, at Ecto's defaults. Only a repo configured to wait for ever gets here.
-  @longest_task 60_000
-
-  @doc false
-  def create_table do
-    if :ets.whereis(@table) == :undefined do
-      :ets.new(@table, [:set, :public, :named_table])
-    end
-
-    :ok
-  end
-
-  # Runs `fun` in a process of its own and returns its monitor. The result is
-  # the reason that process ends with: `{:DOWN, monitor, :process, _, reason}`
-  # arrives in any case, and `task_result/1` reads it.
-  #
-  # Monitored and not linked, so nothing that happens there reaches the caller.
-  # It may outlive the caller, but not for ever.
-  @doc false
-  @spec start_task((-> term()), timeout()) :: {pid(), reference()}
-  def start_task(fun, longest \\ @longest_task) do
-    # A sandboxed connection is found through the processes this one works for.
-    callers = [self() | Process.get(:"$callers", [])]
-
-    spawn_monitor(fn ->
-      Process.put(:"$callers", callers)
-      {:ok, timer} = :timer.kill_after(longest)
-      result = best_effort(fun)
-      :timer.cancel(timer)
-      exit({@table, result})
-    end)
-  end
-
-  @doc false
-  @spec task_result(term()) :: {:ok, term()} | {:error, term()}
-  def task_result({@table, result}), do: result
-  def task_result(reason), do: {:error, {:exited, reason}}
-
-  # `put/4` in a process of its own. It is on record while it runs, because it
-  # can outlive the projection: see await_writers/1.
-  @doc false
-  @spec start_put(module(), projection(), non_neg_integer(), DateTime.t() | nil) :: reference()
-  def start_put(repo, projection, position, occurred_at) do
-    for pid <- recorded(projection), not Process.alive?(pid), do: forget(projection, pid)
-
-    {pid, monitor} = start_task(fn -> put(repo, projection, position, occurred_at) end)
-    :ets.insert(@table, {{projection.name, projection.version, pid}})
-    monitor
-  end
-
-  @doc false
-  @spec writers(projection()) :: [pid()]
-  def writers(projection) do
-    for pid <- recorded(projection), Process.alive?(pid), do: pid
-  end
-
-  # Returns once no write of this projection is running on this node. A write
-  # that ended after the row was deleted would bring it back.
-  @doc false
-  @spec await_writers(projection()) :: :ok
-  def await_writers(projection) do
-    for pid <- recorded(projection) do
-      monitor = Process.monitor(pid)
-      receive do: ({:DOWN, ^monitor, _, _, _} -> forget(projection, pid))
-    end
-
-    :ok
-  end
-
-  defp recorded(%{name: name, version: version}) do
-    for [pid] <- :ets.match(@table, {{name, version, :"$1"}}), do: pid
-  end
-
-  defp forget(%{name: name, version: version}, pid),
-    do: :ets.delete(@table, {name, version, pid})
 
   # The one place that decides what a failed watermark operation is: the call
   # raised, or it exited. Most repo failures raise, including a pool that is

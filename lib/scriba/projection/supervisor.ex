@@ -52,9 +52,13 @@ defmodule Scriba.Projection.Supervisor do
   def init(opts) do
     coordinator_opts = Keyword.put(opts, :supervisor_pid, self())
 
+    # The watermark is last because nothing depends on it: when its process dies,
+    # `:rest_for_one` restarts that process alone. Each of its crashes does count
+    # against the budget above.
     children = [
       {Scriba.Projection.Coordinator, coordinator_opts},
-      {Scriba.Projection.Pipeline, opts}
+      {Scriba.Projection.Pipeline, opts},
+      {Scriba.Projection.WatermarkKeeper, opts}
     ]
 
     Supervisor.init(children,

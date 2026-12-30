@@ -82,6 +82,20 @@ defmodule Scriba.PropertyDb.LagTelemetryTest do
     refute_receive {^ref, _, _}, 1_000
   end
 
+  test "says nothing while the Coordinator does not answer, and carries on afterwards",
+       %{name: name, ref: ref} do
+    :ok = Watermark.put(Repo, %{name: name, version: 1}, 5, DateTime.utc_now())
+    coordinator = start_coordinator(name, lag_interval: 100)
+    assert_receive {^ref, _, _}, 2_000
+
+    :ok = :sys.suspend(coordinator)
+    drain(ref)
+    refute_receive {^ref, _, _}, 1_500
+    :ok = :sys.resume(coordinator)
+
+    assert_receive {^ref, %{watermark: 5}, %{status: :initializing}}, 2_000
+  end
+
   test "can be turned off", %{name: name, ref: ref} do
     :ok = Watermark.put(Repo, %{name: name, version: 1}, 5, DateTime.utc_now())
 
@@ -90,10 +104,18 @@ defmodule Scriba.PropertyDb.LagTelemetryTest do
     refute_receive {^ref, _, _}, 1_000
   end
 
+  # What was on its way when the Coordinator was suspended.
+  defp drain(ref) do
+    receive do
+      {^ref, _, _} -> drain(ref)
+    after
+      150 -> :ok
+    end
+  end
+
   defp start_coordinator(name, opts) do
-    # The Coordinator alone, without a Pipeline: lag reporting is its job and
-    # it must not depend on a source being reachable. It stays in
-    # :initializing here, polling for a producer that never arrives, which is
+    # Without a Pipeline: lag reporting must not depend on a source being
+    # reachable. The Coordinator stays in :initializing here, polling for a producer that never arrives, which is
     # itself worth covering — a projection that cannot start is one whose lag
     # an operator very much wants to see growing.
     opts =
@@ -110,8 +132,8 @@ defmodule Scriba.PropertyDb.LagTelemetryTest do
         opts
       )
 
-    pid = start_supervised!({Scriba.Projection.Coordinator, opts})
-    Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), pid)
-    pid
+    coordinator = start_supervised!({Scriba.Projection.Coordinator, opts})
+    start_supervised!({Scriba.Projection.WatermarkKeeper, opts})
+    coordinator
   end
 end

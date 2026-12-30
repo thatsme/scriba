@@ -9,6 +9,7 @@ defmodule Scriba.Reset do
   # Scriba does not know which tables a handler writes.
 
   alias Ecto.Adapters.SQL
+  alias Scriba.Projection.WatermarkKeeper
 
   @type projection :: %{name: String.t(), version: pos_integer()}
   @type counts :: %{
@@ -23,7 +24,9 @@ defmodule Scriba.Reset do
   """
   @spec run(module(), projection(), keyword()) :: counts()
   def run(repo, %{name: name, version: version} = projection, opts \\ []) do
-    Scriba.Watermark.await_writers(projection)
+    # A stopped projection keeps its watermark process, and a write of it that
+    # ended after the row was deleted would bring the row back.
+    WatermarkKeeper.settle(projection)
 
     counts = %{
       positions: delete_from(repo, "scriba_positions", name, version),

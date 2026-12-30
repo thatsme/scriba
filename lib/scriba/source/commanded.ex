@@ -81,21 +81,18 @@ defmodule Scriba.Source.Commanded do
 
   ## Watermark persistence
 
-  The producer also records how far the projection has got. `ack_contiguous/1`
+  The producer also reports how far the projection has got. `ack_contiguous/1`
   already computes the highest gapless committed position in order to
-  acknowledge safely, so persisting that number costs a write rather than a
-  second calculation: it goes to `scriba_watermarks` (see `Scriba.Watermark`),
-  throttled to at most one write a second while events are in flight and
-  flushed immediately once the in-flight queue drains, so an idle projection
-  does not sit on a stale number. Each write runs in a process of its own, one
-  at a time, so that a slow database does not keep this one waiting.
+  acknowledge safely, so no second calculation is needed. The producer sends
+  that position to the projection's watermark process, which writes it to
+  `scriba_watermarks` (see `Scriba.Watermark`): at most once a second while
+  events are in flight, and at once when none is, so that an idle projection
+  does not sit on a stale number. The producer does not wait for the write.
 
-  The Pipeline supplies the repo and projection identity through a
-  `:scriba_watermark` option it injects into every source's opts. A source
-  that does not compute a contiguous position ignores it, and a failed write
-  is logged rather than raised — the watermark is observability, and losing
-  one should not cost the projection. The log says when writes start failing
-  and when they work again, not each failure in between.
+  A failed write is logged rather than raised — the watermark is
+  observability, and losing one should not cost the projection. The log says
+  when writes start failing and when they work again, not each failure in
+  between.
 
   ## Standby: what happens when another subscriber holds the name
 
@@ -120,17 +117,19 @@ defmodule Scriba.Source.Commanded do
   — its pipeline is up and healthy — so the telemetry, not the status, is
   what distinguishes the node doing the work from the ones waiting.
 
-  Any other error is not a standby. An application that is not running or a
-  store that cannot be reached raises, a second after the attempt, and the
-  replacement tries again. The log shows one crash a second for as long as the
-  cause lasts, and the projection reports `:running` meanwhile.
+  Every other failure to subscribe takes the same path: an application that is
+  not running, a store that does not answer. `[:scriba, :source, :standby]`
+  carries the `:reason`. The log says it once, after the fast attempts, as a
+  warning, and the projection reports `:running` meanwhile. Such a failure can
+  be permanent, and is retried all the same.
 
   ## When the subscription dies
 
   The event store may run a subscription in a process of its own and not tell
   the subscriber that it died. This producer monitors that process and ends
   with it, no sooner than a second after it had subscribed. Its replacement
-  subscribes again and receives everything that was not acknowledged.
+  subscribes again and receives everything that was not acknowledged. This is
+  the only trouble with a subscription that ends the producer.
 
   ## What a pause holds
 
@@ -162,10 +161,6 @@ defmodule Scriba.Source.Commanded do
       :start_from,
       :subscribe_opts,
       :producer,
-      # Where to persist the contiguous watermark, and who to persist it as.
-      # nil when the source runs outside a pipeline (unit tests), or against
-      # a target with no repo.
-      :watermark,
       # The projection this source feeds; nil outside a pipeline.
       :projection,
       # The live subscription, once acquired. nil while standing by.
@@ -189,18 +184,7 @@ defmodule Scriba.Source.Commanded do
       in_flight: :queue.new(),
       # Event numbers whose batch committed but which cannot be acknowledged
       # yet, because an earlier event has not. See ack_contiguous/1.
-      committed: MapSet.new(),
-      # Throttle for the watermark write: the last position handed over to be
-      # written, and when.
-      watermark_written: 0,
-      watermark_written_at: nil,
-      # The monitor of the write that is running, and the position and event
-      # time to write after it. Only the newest is kept.
-      watermark_writer: nil,
-      watermark_next: nil,
-      # Whether the last watermark write succeeded. Starts true so that the
-      # first failure is logged; see watermark_not_written/2.
-      watermark_writable: true
+      committed: MapSet.new()
     ]
   end
 
@@ -212,7 +196,7 @@ defmodule Scriba.Source.Commanded do
 
   alias Scriba.Delivery
   alias Scriba.Event
-  alias Scriba.Watermark
+  alias Scriba.Projection.WatermarkKeeper
 
   # Built from string literals so Elixir's compiler does not treat these as
   # static module references — keeps compilation independent of `:commanded`.
@@ -280,7 +264,6 @@ defmodule Scriba.Source.Commanded do
       # batch-processor process, not here, so it needs an address to signal
       # when a batch fails to commit. Carried in every message's ack_ref.
       producer: self(),
-      watermark: watermark_config(opts),
       projection: get_in(opts, [:scriba_watermark, :projection])
     }
 
@@ -290,11 +273,6 @@ defmodule Scriba.Source.Commanded do
   # Backoff for the reap race described below. Cumulative ~1.5s, which is far
   # longer than a DOWN takes to process and far shorter than a human notices.
   @resubscribe_backoff [50, 100, 200, 400, 800]
-
-  # How often the contiguous watermark is written. Under load the position
-  # advances with every batch; the number is for operators, who do not need
-  # it to the millisecond.
-  @watermark_interval_ms 1_000
 
   # Once the fast reap-race attempts are spent, a standby retries about once
   # a minute. The jitter keeps nodes that started together from retrying in
@@ -310,7 +288,9 @@ defmodule Scriba.Source.Commanded do
   # Subscribing is retried until it succeeds, because "someone else holds
   # this subscription" is a normal state on a rolling deploy, not an error.
   # The node that loses the race stands by and takes over when the holder
-  # goes away.
+  # goes away. An event store that is not running, or does not answer, is
+  # waited for in the same way and on the same schedule: whatever this process
+  # is refused for, ending would not change it.
   #
   # The first few attempts are fast, for the reap race: a producer that died
   # deliberately to force a replay resubscribes within milliseconds, and the
@@ -327,11 +307,7 @@ defmodule Scriba.Source.Commanded do
       state.subscribe_opts
     ])
   catch
-    # The event store is not running, or did not answer. The replacement of
-    # this process tries again at once, so the pause is here.
-    kind, reason ->
-      Process.sleep(@recovery_interval_ms)
-      :erlang.raise(kind, reason, __STACKTRACE__)
+    kind, reason -> {:error, {kind, reason}}
   end
 
   # Three phases, because two different failures share this path and they
@@ -364,7 +340,7 @@ defmodule Scriba.Source.Commanded do
     end
   end
 
-  defp standby_message(state) do
+  defp standby_message(state, :subscription_already_exists) do
     """
     Scriba is standing by for subscription #{inspect(state.subscription_name)}: \
     another subscriber holds it. Retrying every second for the next \
@@ -383,68 +359,25 @@ defmodule Scriba.Source.Commanded do
     """
   end
 
+  defp standby_message(state, reason) do
+    """
+    Scriba could not subscribe to #{inspect(state.subscription_name)} on \
+    #{inspect(state.application)}. Retrying every second for the next \
+    #{@recovery_attempts}s, then about once a minute, until it succeeds. \
+    The last attempt failed with: #{inspect(reason)}
+    """
+  end
+
   @impl GenStage
   def handle_demand(demand, state) when demand > 0 do
     dispatch(%{state | demand: state.demand + demand})
   end
 
   @impl GenStage
-  def handle_info(:scriba_subscribe, state) do
+  def handle_info(:scriba_subscribe, %{subscription: nil} = state) do
     case attempt_subscribe(state) do
-      {:ok, subscription} ->
-        if state.subscribe_attempt > 0 do
-          Logger.info(
-            "Scriba acquired subscription #{inspect(state.subscription_name)} " <>
-              "after #{state.subscribe_attempt} attempt(s)"
-          )
-        end
-
-        :telemetry.execute(
-          [:scriba, :source, :subscribed],
-          %{attempts: state.subscribe_attempt},
-          %{subscription: state.subscription_name}
-        )
-
-        {:noreply, [],
-         %{
-           state
-           | subscription: subscription,
-             subscription_monitor: monitor_subscription(subscription),
-             subscribed_at: System.monotonic_time(:millisecond),
-             subscribe_attempt: 0
-         }}
-
-      {:error, :subscription_already_exists} ->
-        attempt = state.subscribe_attempt + 1
-        delay = subscribe_delay(attempt)
-
-        # Loud once, quiet after. A standby is a steady state, and a line per
-        # minute per projection is noise; the telemetry event carries the
-        # ongoing signal.
-        if attempt == length(@resubscribe_backoff) + 1 do
-          Logger.info(standby_message(state))
-        end
-
-        :telemetry.execute(
-          [:scriba, :source, :standby],
-          %{attempt: attempt, retry_in_ms: delay},
-          %{subscription: state.subscription_name, reason: :subscription_already_exists}
-        )
-
-        Process.send_after(self(), :scriba_subscribe, delay)
-
-        {:noreply, [], %{state | subscribe_attempt: attempt}}
-
-      {:error, reason} ->
-        # Anything else is not contention: an application that is not running,
-        # a store that is not reachable. Waiting quietly would hide it. Raised
-        # after a pause, because the replacement tries again at once.
-        Process.sleep(@recovery_interval_ms)
-
-        raise """
-        Scriba could not subscribe to #{inspect(state.subscription_name)} on \
-        #{inspect(state.application)}: #{inspect(reason)}
-        """
+      {:ok, subscription} -> {:noreply, [], acquired(state, subscription)}
+      {:error, reason} -> {:noreply, [], stand_by(state, reason)}
     end
   end
 
@@ -452,6 +385,13 @@ defmodule Scriba.Source.Commanded do
     # Subscription confirmed live. Events buffered before this point (if the
     # adapter delivers early) are dispatched now rather than dropped.
     dispatch(%{state | subscribed: true})
+  end
+
+  # An attempt that was given up can still have succeeded: the event store took
+  # longer to answer than the call waits. Every further attempt would be refused
+  # because this process itself holds the subscription.
+  def handle_info({:subscribed, sub}, %{subscription: nil} = state) do
+    dispatch(%{acquired(state, sub) | subscribed: true})
   end
 
   def handle_info({:subscribed, _other}, state), do: {:noreply, [], state}
@@ -472,7 +412,10 @@ defmodule Scriba.Source.Commanded do
     with %{name: name, version: version} <- state.projection, do: Delivery.fail(name, version)
 
     # Not more often than once a second, however often the subscription dies.
-    # Broadway gives up on a producer that dies three times within one.
+    # Broadway gives up on a producer that dies three times within one: the
+    # supervisor it starts producers under allows two restarts a second for each
+    # of them, and that is not configurable (build_producer_supervisor_spec/2 in
+    # Broadway.Topology).
     age = System.monotonic_time(:millisecond) - state.subscribed_at
     Process.send_after(self(), {:subscription_lost, reason}, max(@recovery_interval_ms - age, 0))
 
@@ -528,16 +471,6 @@ defmodule Scriba.Source.Commanded do
 
       {:noreply, [], ack_contiguous(%{state | committed: committed})}
     end
-  end
-
-  def handle_info({:DOWN, writer, :process, _, reason}, %{watermark_writer: writer} = state) do
-    state =
-      case Watermark.task_result(reason) do
-        {:ok, :ok} -> watermark_written(state)
-        {:error, failure} -> watermark_not_written(state, failure)
-      end
-
-    {:noreply, [], write_next_watermark(%{state | watermark_writer: nil})}
   end
 
   def handle_info(:scriba_pause, state) do
@@ -682,6 +615,51 @@ defmodule Scriba.Source.Commanded do
 
   ## Internals
 
+  defp acquired(state, subscription) do
+    if state.subscribe_attempt > 0 do
+      Logger.info(
+        "Scriba acquired subscription #{inspect(state.subscription_name)} " <>
+          "after #{state.subscribe_attempt} attempt(s)"
+      )
+    end
+
+    :telemetry.execute(
+      [:scriba, :source, :subscribed],
+      %{attempts: state.subscribe_attempt},
+      %{subscription: state.subscription_name}
+    )
+
+    %{
+      state
+      | subscription: subscription,
+        subscription_monitor: monitor_subscription(subscription),
+        subscribed_at: System.monotonic_time(:millisecond),
+        subscribe_attempt: 0
+    }
+  end
+
+  defp stand_by(state, reason) do
+    attempt = state.subscribe_attempt + 1
+    delay = subscribe_delay(attempt)
+
+    # Loud once, quiet after. A standby is a steady state, and a line per
+    # minute per projection is noise; the telemetry event carries the
+    # ongoing signal.
+    if attempt == length(@resubscribe_backoff) + 1 do
+      level = if reason == :subscription_already_exists, do: :info, else: :warning
+      Logger.log(level, standby_message(state, reason))
+    end
+
+    :telemetry.execute(
+      [:scriba, :source, :standby],
+      %{attempt: attempt, retry_in_ms: delay},
+      %{subscription: state.subscription_name, reason: reason}
+    )
+
+    Process.send_after(self(), :scriba_subscribe, delay)
+    %{state | subscribe_attempt: attempt}
+  end
+
   # The in-memory adapter of Commanded has no such process and returns the
   # subscriber itself.
   defp monitor_subscription(pid) when is_pid(pid) and pid != self(), do: Process.monitor(pid)
@@ -719,88 +697,19 @@ defmodule Scriba.Source.Commanded do
       apply(@event_store, :ack_event, [state.application, state.subscription, last_contiguous])
     end
 
+    report_watermark(state.projection, last_contiguous, :queue.is_empty(in_flight))
+
     %{state | in_flight: in_flight, committed: committed}
-    |> record_watermark(last_contiguous)
   end
 
   # The acknowledged position IS the watermark: ack_contiguous/1 has just
-  # established that everything below it is accounted for. Written outside
-  # the commit transaction, so it can only lag what was applied — see
-  # `Scriba.Watermark` for why that direction is the safe one.
-  defp record_watermark(state, nil), do: state
-  defp record_watermark(%{watermark: nil} = state, _event), do: state
+  # established that everything below it is accounted for. Handed on, not
+  # written here: a failed batch has to be reacted to at once, whatever the
+  # database does.
+  defp report_watermark(projection, event, caught_up?) when projection != nil and event != nil,
+    do: WatermarkKeeper.report(projection, event.event_number, event.created_at, caught_up?)
 
-  defp record_watermark(state, event) do
-    position = event.event_number
-    now = System.monotonic_time(:millisecond)
-
-    # Throttled while events are still in flight, immediate once they are
-    # not. Without the second condition a catch-up that finishes inside the
-    # throttle window leaves the last position unwritten, and an idle
-    # projection reports a stale watermark indefinitely — precisely when an
-    # operator is most likely to be reading it.
-    caught_up? = :queue.is_empty(state.in_flight)
-
-    due? =
-      is_nil(state.watermark_written_at) or
-        now - state.watermark_written_at >= @watermark_interval_ms
-
-    if position > state.watermark_written and (due? or caught_up?) do
-      write_next_watermark(%{
-        state
-        | watermark_next: {position, event.created_at},
-          watermark_written: position,
-          watermark_written_at: now
-      })
-    else
-      state
-    end
-  end
-
-  # A watermark write is observability, not correctness. Losing one costs a
-  # stale number until the next write. It may therefore neither take this
-  # process down nor keep it waiting: a failed batch has to be reacted to at
-  # once.
-  defp write_next_watermark(%{watermark_writer: nil, watermark_next: {position, at}} = state) do
-    %{repo: repo, projection: projection} = state.watermark
-    writer = Watermark.start_put(repo, projection, position, at)
-    %{state | watermark_writer: writer, watermark_next: nil}
-  end
-
-  defp write_next_watermark(state), do: state
-
-  # Logged when it changes, not on every write: under load there is a write a
-  # second, and an outage would repeat the same line for as long as it lasts.
-  defp watermark_written(%{watermark_writable: true} = state), do: state
-
-  defp watermark_written(%{watermark: %{projection: projection}} = state) do
-    Logger.info(
-      "Scriba can persist the watermark again for #{projection.name} v#{projection.version}"
-    )
-
-    %{state | watermark_writable: true}
-  end
-
-  defp watermark_not_written(%{watermark_writable: false} = state, _failure), do: state
-
-  defp watermark_not_written(%{watermark: %{projection: projection}} = state, failure) do
-    Logger.warning(
-      "Scriba could not persist the watermark for " <>
-        "#{projection.name} v#{projection.version}: #{Watermark.format_failure(failure)}"
-    )
-
-    %{state | watermark_writable: false}
-  end
-
-  defp watermark_config(opts) do
-    case Keyword.get(opts, :scriba_watermark) do
-      config when is_list(config) ->
-        watermark_config(Keyword.get(config, :repo), Keyword.get(config, :projection))
-
-      _ ->
-        nil
-    end
-  end
+  defp report_watermark(_projection, _event, _caught_up?), do: :ok
 
   # The prefix arithmetic on its own, separated from the acknowledgement it
   # feeds so it can be exercised without a store: given the in-flight queue in
@@ -903,12 +812,6 @@ defmodule Scriba.Source.Commanded do
          }, commanded_event}
     }
   end
-
-  # Both halves are required: a repo with no projection identity has nowhere
-  # to write, and an identity with no repo has nothing to write to.
-  defp watermark_config(nil, _projection), do: nil
-  defp watermark_config(_repo, nil), do: nil
-  defp watermark_config(repo, projection), do: %{repo: repo, projection: projection}
 
   defp ensure_commanded_loaded! do
     unless Code.ensure_loaded?(@commanded_marker) do

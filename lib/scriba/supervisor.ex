@@ -23,10 +23,6 @@ defmodule Scriba.Supervisor do
     # pipeline processes whose death it has to detect. See `Scriba.Delivery`.
     Scriba.Delivery.create_table()
 
-    # Watermark writes in progress. They can outlive the pipeline that started
-    # them, and `Scriba.reset/2` has to wait for them. See `Scriba.Watermark`.
-    Scriba.Watermark.create_table()
-
     children = [
       # Public addresses: coordinators, pipelines, per-projection supervisors.
       Scriba.Registry,

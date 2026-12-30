@@ -8,7 +8,6 @@ defmodule Scriba.Projection.Coordinator do
   alias Scriba.Circuit
   alias Scriba.Delivery
   alias Scriba.Projection.Pipeline
-  alias Scriba.Watermark
 
   defstruct [
     :name,
@@ -21,7 +20,6 @@ defmodule Scriba.Projection.Coordinator do
     :pipeline_pid,
     :pipeline_ref,
     :repo,
-    :lag_interval,
     :replay_grace,
     # Monitors of the processes that hold events between producer and commit,
     # and the Pipeline they belong to.
@@ -48,27 +46,15 @@ defmodule Scriba.Projection.Coordinator do
     # pause has to be reapplied to the new producer, and a halt has to be
     # preserved rather than cleared by a restart nobody asked for. Reset to
     # `:running` once honoured.
-    ready_state: :running,
-    # Whether the last lag tick could read the watermark. Starts true so that
-    # the first failure is logged; see watermark_unreadable/2.
-    watermark_readable: true,
-    # The monitor of the lag read that is running.
-    lag_reader: nil
+    ready_state: :running
   ]
 
   # Used only for the one-shot pipeline-pid lookup re-arm (see :state_timeout
   # handler below). Do NOT reach for :state_timeout when adding periodic
-  # timers — the lag tick below is one, and :state_timeout is reset by
-  # every event in the state and silently stops firing under load. Use
-  # Process.send_after(self(), :tick, interval) self-messages instead.
+  # timers: it is reset by every event in the state and silently stops firing
+  # under load. Use Process.send_after(self(), :tick, interval) instead.
   # See SCRIBA_ARCHITECTURE.md §7.5 for the rationale.
   @poll_interval 50
-
-  # How often [:scriba, :projection, :lag] fires. Lag is a trend, not an
-  # instant: alerting on it means "behind for a while", so a five-second
-  # cadence carries the signal at a fraction of the query cost of a tighter
-  # one. `lag_interval: 0` turns it off.
-  @default_lag_interval 5_000
 
   # How long a source may take, on top of the backoff, to begin a new delivery
   # after a failure. The pipeline adds what the source says it can need to
@@ -168,10 +154,10 @@ defmodule Scriba.Projection.Coordinator do
   serializes through the state-machine's normal event loop and reflects
   any in-flight transitions consistently).
   """
-  def get_status(name, version) do
+  def get_status(name, version, timeout \\ :infinity) do
     case Registry.lookup(Scriba.Registry, {:coordinator, name, version}) do
       [{_pid, _}] ->
-        {:ok, :gen_statem.call(via_tuple(name, version), :get_status)}
+        {:ok, :gen_statem.call(via_tuple(name, version), :get_status, timeout)}
 
       [] ->
         {:error, :not_found}
@@ -196,11 +182,8 @@ defmodule Scriba.Projection.Coordinator do
       handler: Keyword.fetch!(opts, :handler),
       supervisor_pid: Keyword.fetch!(opts, :supervisor_pid),
       repo: Scriba.Position.resolve_repo(opts, target_spec),
-      lag_interval: Keyword.get(opts, :lag_interval, @default_lag_interval),
       replay_grace: Keyword.get(opts, :replay_grace, @default_replay_grace)
     }
-
-    schedule_lag_tick(data)
 
     # Initialize the position cache once per Coordinator-process lifetime.
     # The wipe-then-preload runs here (not on every :running enter) so that
@@ -359,12 +342,6 @@ defmodule Scriba.Projection.Coordinator do
   def handle_event(:internal, {:complete_drain, from}, :draining, data) do
     _ = Supervisor.terminate_child(data.supervisor_pid, Pipeline)
     {:next_state, :stopped, data, [{:reply, from, :ok}]}
-  end
-
-  ## A lag read ended
-
-  def handle_event(:info, {:DOWN, ref, :process, _, reason}, state, %{lag_reader: ref} = data) do
-    {:keep_state, emit_lag(%{data | lag_reader: nil}, state, Watermark.task_result(reason))}
   end
 
   ## Pipeline DOWN — observation only; rest_for_one will restart it
@@ -557,89 +534,6 @@ defmodule Scriba.Projection.Coordinator do
 
   def handle_event({:call, from}, cmd, state, _data) when cmd in [:pause, :resume, :stop] do
     {:keep_state_and_data, [{:reply, from, {:error, {:invalid_state, state}}}]}
-  end
-
-  ## Lag reporting
-
-  # Self-message, not :state_timeout. A state_timeout is reset by every event
-  # in that state, so under load — exactly when lag matters — it would be
-  # pushed back indefinitely and silently stop firing. §7.5.
-  def handle_event(:info, :scriba_lag_tick, _state, data) do
-    schedule_lag_tick(data)
-
-    {:keep_state, read_lag(data)}
-  end
-
-  defp schedule_lag_tick(%{lag_interval: interval}) when interval in [0, nil], do: :ok
-
-  defp schedule_lag_tick(%{lag_interval: interval}) do
-    Process.send_after(self(), :scriba_lag_tick, interval)
-    :ok
-  end
-
-  # Reading the watermark is a database round-trip on a timer, and may neither
-  # take the Coordinator down nor keep it waiting: a process that is lost
-  # meanwhile would be attributed to the wrong delivery. So it is read in a
-  # process of its own. A tick that finds the previous read still running does
-  # nothing.
-  #
-  # No event is emitted before the projection has committed anything. A lag
-  # of zero and "nothing to report yet" are different statements, and a
-  # measurement that conflates them would read as caught-up.
-  defp read_lag(%{repo: nil} = data), do: data
-  defp read_lag(%{lag_reader: reader} = data) when is_reference(reader), do: data
-
-  defp read_lag(%{repo: repo} = data) do
-    projection = %{name: data.name, version: data.version}
-    {_pid, reader} = Watermark.start_task(fn -> Watermark.get(repo, projection) end)
-    %{data | lag_reader: reader}
-  end
-
-  defp emit_lag(data, state, result) do
-    case result do
-      {:ok, watermark} ->
-        execute_lag(watermark, %{name: data.name, version: data.version}, state)
-        watermark_readable(data)
-
-      {:error, failure} ->
-        watermark_unreadable(data, failure)
-    end
-  end
-
-  defp execute_lag(%{position: position, occurred_at: %DateTime{} = at}, projection, state) do
-    lag_ms = DateTime.utc_now() |> DateTime.diff(at, :millisecond) |> max(0)
-
-    :telemetry.execute(
-      [:scriba, :projection, :lag],
-      %{lag_ms: lag_ms, watermark: position},
-      %{projection: projection, status: state}
-    )
-  end
-
-  defp execute_lag(_no_lag_to_report, _projection, _state), do: :ok
-
-  # Logged when it changes, not on every tick: swallowing a failure would hide
-  # a misconfigured repo forever, and repeating it every five seconds would
-  # bury the line that says when the trouble started.
-  defp watermark_readable(%{watermark_readable: true} = data), do: data
-
-  defp watermark_readable(data) do
-    Logger.info(
-      "Scriba can read the watermark for lag reporting again for #{data.name} v#{data.version}"
-    )
-
-    %{data | watermark_readable: true}
-  end
-
-  defp watermark_unreadable(%{watermark_readable: false} = data, _failure), do: data
-
-  defp watermark_unreadable(data, failure) do
-    Logger.warning(
-      "Scriba could not read the watermark for lag reporting for " <>
-        "#{data.name} v#{data.version}: #{Watermark.format_failure(failure)}"
-    )
-
-    %{data | watermark_readable: false}
   end
 
   ## Helpers

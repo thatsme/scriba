@@ -14,12 +14,15 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  import ExUnit.CaptureLog
+
   @moduletag :property_db
   @moduletag :capture_log
   @moduletag timeout: 600_000
 
   alias Scriba.Projection.Coordinator
   alias Scriba.Projection.Supervisor, as: ProjSup
+  alias Scriba.Projection.WatermarkKeeper
   alias Scriba.Test.BufferedEventStore
   alias Scriba.Test.DirectRepo
   alias Scriba.Test.Faults
@@ -249,8 +252,7 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       assert Faults.remaining() == %{}
     end
 
-    # The Coordinator may be busy, for as long as a read of the watermark takes,
-    # when a Pipeline starts.
+    # The Coordinator may be busy when a Pipeline starts.
     test "is reported with the reason it died of, however late the Coordinator is",
          %{name: name} do
       events = watch([@process_lost])
@@ -432,26 +434,26 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       assert seen(events) == []
     end
 
-    test "a write outlives its producer, and moves nothing backwards", %{name: name} do
+    test "the newest position is written after it, whatever becomes of the producer",
+         %{name: name} do
       start_projection(name, buffer_size: 500)
-      projection = %{name: name, version: 1}
 
       with_locked_watermarks(fn ->
         append(name, "s", 1..4)
         assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
-        assert [writer] = Watermark.writers(projection)
+        keeper = keeper(name)
+        assert H.wait_until(fn -> waiting_for_the_database?(keeper) end)
 
         producer = producer(name)
         Process.exit(producer, :kill)
         assert H.wait_until(fn -> producer(name) not in [nil, producer] end)
-        assert Process.alive?(writer)
 
         append(name, "s", 5..8)
         assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 8 end)
+        assert keeper(name) == keeper
       end)
 
-      assert H.wait_until(fn -> Watermark.writers(projection) == [] end)
-      assert %{position: 8} = Watermark.get(DirectRepo, projection)
+      assert H.wait_until(fn -> stored_watermark(name) == 8 end)
     end
 
     test "reset waits for a write that is still running", %{name: name} do
@@ -462,13 +464,66 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
         append(name, "s", 1..4)
         assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
         assert :ok = Coordinator.stop(name, 1)
-        assert [_writer] = Watermark.writers(%{name: name, version: 1})
+        assert waiting_for_the_database?(keeper(name))
         spawn_link(fn -> send(test, {:reset, Scriba.reset(name, repo: DirectRepo)}) end)
         refute_receive {:reset, _}, 200
       end)
 
       assert_receive {:reset, {:ok, %{positions: 1, watermark: 1}}}, 5_000
-      assert Watermark.get(DirectRepo, %{name: name, version: 1}) == nil
+      Process.sleep(200)
+      assert stored_watermark(name) == nil
+    end
+
+    test "reset is not undone by a write of a projection that is gone", %{name: name} do
+      start_projection(name, buffer_size: 500)
+      test = self()
+
+      with_locked_watermarks(fn ->
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
+        assert H.wait_until(fn -> waiting_for_the_database?(keeper(name)) end)
+        :ok = stop_supervised(name)
+        spawn_link(fn -> send(test, {:reset, Scriba.reset(name, repo: DirectRepo)}) end)
+        Process.sleep(300)
+      end)
+
+      assert_receive {:reset, {:ok, %{positions: 1}}}, 5_000
+      Process.sleep(200)
+      assert stored_watermark(name) == nil
+    end
+  end
+
+  describe "the process of the watermark" do
+    test "dies alone, and its replacement goes on", %{name: name} do
+      start_projection(name)
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+      others = [coordinator(name), GenServer.whereis(pipeline(name)), producer(name)]
+
+      for _ <- 1..5 do
+        keeper = keeper(name)
+        Process.exit(keeper, :kill)
+        assert H.wait_until(fn -> keeper(name) not in [nil, keeper] end)
+      end
+
+      append(name, "s", 4..6)
+      assert settled(name, 6) == every_event_once(6)
+      assert H.wait_until(fn -> stored_watermark(name) == 6 end)
+      assert [coordinator(name), GenServer.whereis(pipeline(name)), producer(name)] == others
+    end
+
+    test "records a projection from the start again after a reset", %{name: name} do
+      start_projection(name)
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+      assert H.wait_until(fn -> stored_watermark(name) == 3 end)
+      projection = %{name: name, version: 1}
+
+      :ok = Coordinator.stop(name, 1)
+      assert {:ok, %{watermark: 1}} = Scriba.reset(name, repo: DirectRepo)
+
+      WatermarkKeeper.report(projection, 2, DateTime.utc_now(), true)
+      assert H.wait_until(fn -> stored_watermark(name) == 2 end)
     end
   end
 
@@ -504,6 +559,48 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       end
     end
 
+    # The commit of 1 to 3 is running when the replacement delivers 1 to 6. They
+    # are handled before it ends, and make up one batch after it.
+    test "during a commit leaves out what that commit did, and no more", %{name: name} do
+      events =
+        watch([
+          @batch_failed,
+          [:scriba, :projection, :event, :skipped],
+          [:scriba, :projection, :batch, :stop]
+        ])
+
+      test = self()
+
+      arm(name, 1, fn ->
+        send(test, :committing)
+        Process.sleep(1_000)
+      end)
+
+      start_projection(name, buffer_size: 50, batch_size: 50)
+      # A subscription that dies within a second is replaced only after it.
+      Process.sleep(1_100)
+      append(name, "s", 1..3)
+      assert_receive :committing, 5_000
+      append(name, "s", 4..6)
+      Process.exit(BufferedEventStore.subscription_process(App, name), :kill)
+
+      assert settled(name, 6) == every_event_once(6)
+
+      assert events
+             |> seen([:scriba, :projection, :event, :skipped])
+             |> Enum.map(fn {_, _, %{reason: reason, position: n}} -> {reason, n} end) ==
+               [dedup: 1, dedup: 2, dedup: 3]
+
+      assert events
+             |> seen([:scriba, :projection, :batch, :stop])
+             |> Enum.map(fn {_, %{batch_size: size}, _} -> size end) == [3, 6]
+
+      # Nothing is missing before the next event.
+      append(name, "s", 7..7)
+      assert settled(name, 7) == every_event_once(7)
+      assert seen(events, @batch_failed) == []
+    end
+
     test "again and again reaches no restart budget", %{name: name} do
       start_projection(name)
       assert H.wait_until(fn -> status(name) == :running end)
@@ -522,19 +619,53 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
     end
   end
 
-  test "an event store that is gone for a while costs no Pipeline", %{name: name} do
-    start_projection(name)
-    append(name, "s", 1..3)
-    assert settled(name, 3) == every_event_once(3)
-    pipeline = GenServer.whereis(pipeline(name))
+  describe "an event store" do
+    test "that is gone for a while is waited for by the same producer", %{name: name} do
+      events = watch([[:scriba, :source, :standby]])
+      start_projection(name)
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+      pipeline = GenServer.whereis(pipeline(name))
+      producer = producer(name)
 
-    :ok = stop_supervised(App)
-    Process.sleep(4_000)
-    start_supervised!(App)
+      :ok = stop_supervised(App)
+      # The one whose subscription died is replaced, once.
+      assert H.wait_until(fn -> producer(name) not in [nil, producer] end)
+      producer = producer(name)
 
-    # The store kept nothing, so the subscription is all there is to see.
-    assert H.wait_until(fn -> BufferedEventStore.subscribed?(App, name) end)
-    assert GenServer.whereis(pipeline(name)) == pipeline
+      log =
+        capture_log(fn ->
+          Process.sleep(4_000)
+          assert producer(name) == producer
+          start_supervised!(App)
+          # The store kept nothing, so the subscription is all there is to see.
+          assert H.wait_until(fn -> BufferedEventStore.subscribed?(App, name) end)
+        end)
+
+      assert producer(name) == producer
+      assert GenServer.whereis(pipeline(name)) == pipeline
+      refute log =~ "terminating"
+      assert [_, _] = String.split(log, "could not subscribe to")
+
+      delays = for {_, %{retry_in_ms: delay}, _} <- seen(events), do: delay
+      assert [50, 100, 200, 400, 800, 1_000 | _] = delays
+      assert Enum.all?(seen(events), fn {_, _, meta} -> match?({:error, _}, meta.reason) end)
+    end
+
+    # The producer gives up waiting for the answer after five seconds. By the
+    # time it asks again it is itself the subscriber.
+    test "that answers too late is subscribed to all the same", %{name: name} do
+      store = Process.whereis(Module.concat(App, "BufferedEventStore"))
+      append(name, "s", 1..3)
+      :ok = :sys.suspend(store)
+      start_projection(name)
+      producer = producer(name)
+      Process.sleep(5_500)
+      :ok = :sys.resume(store)
+
+      assert settled(name, 3) == every_event_once(3)
+      assert producer(name) == producer
+    end
   end
 
   test "a message that did not come from the source is not handled, and halts the projection",
@@ -805,6 +936,19 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
     :ok = :sys.suspend(pid)
     fun.()
     if Process.alive?(pid), do: :sys.resume(pid)
+  end
+
+  defp keeper(name), do: GenServer.whereis(WatermarkKeeper.via_tuple(name, 1))
+
+  # In a query, and not in its own loop.
+  defp waiting_for_the_database?(pid) do
+    {:current_stacktrace, stack} = Process.info(pid, :current_stacktrace)
+    Enum.any?(stack, fn {module, function, _, _} -> {module, function} == {Watermark, :put} end)
+  end
+
+  defp stored_watermark(name) do
+    with %{position: position} <- Watermark.get(DirectRepo, %{name: name, version: 1}),
+         do: position
   end
 
   defp producer(name), do: Scriba.Projection.Pipeline.get_producer_pid(name, 1)

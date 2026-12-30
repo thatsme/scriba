@@ -124,6 +124,7 @@ defmodule Scriba.MixProject do
         "Scriba.Projection.Coordinator",
         "Scriba.Delivery",
         "Scriba.Projection.Pipeline",
+        "Scriba.Projection.WatermarkKeeper",
         "Scriba.Projection.Pipeline.handle_batch/4",
         "Scriba.Source.Commanded.start_link/1",
         "Scriba.Source.Commanded.pause/1",
