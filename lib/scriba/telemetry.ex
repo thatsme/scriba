@@ -99,7 +99,9 @@ defmodule Scriba.Telemetry do
 
   It stays silent until the projection has committed something. A projection
   with no watermark reporting `lag_ms: 0` would read as caught-up when it has
-  not started.
+  not started. It is also silent while the watermark cannot be read; the
+  Coordinator logs a warning when that starts and a line at `info` when it
+  ends.
 
   `watermark` in the same measurement is the contiguous global position
   (`Scriba.Watermark`), which is what makes the pair useful for rebuild

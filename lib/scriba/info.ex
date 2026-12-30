@@ -8,11 +8,12 @@ defmodule Scriba.Info do
   Coordinator: `:name`, `:version` and the position fields
   (`:safe_position`, `:stream_positions`) come from the position cache;
   `:status`, `:source` and `:target` come from the Coordinator's status
-  call; `:watermark` and `:lag_ms` are read from `scriba_watermarks`.
+  call; `:watermark` and `:lag_ms` are read from `scriba_watermarks`, and
+  `:watermark_status` says how that read went.
 
   Three fields are legitimately `nil`: `:halt_reason` until a halt occurs,
-  and `:watermark`/`:lag_ms` before the projection has committed anything or
-  for a source that reports no watermark.
+  and `:watermark`/`:lag_ms` whenever there is no watermark to report —
+  `:watermark_status` says why.
 
   When no Coordinator is registered, `Scriba.info/2` returns
   `{:error, :not_found}` rather than a partially-populated struct.
@@ -54,11 +55,29 @@ defmodule Scriba.Info do
   `:stream_positions` it answers for the projection rather than per stream.
   `:lag_ms` is how long ago the event at that position happened.
 
-  Both are `nil` until the projection has committed something, and both stay
-  `nil` for a source that does not report a watermark — `Scriba.Source.Commanded`
-  does, `Scriba.Test.Source` does not. They are read from `scriba_watermarks`,
-  written outside the commit transaction and throttled, so they trail reality
-  slightly even when everything is healthy. See `Scriba.Watermark`.
+  They are read from `scriba_watermarks`, written outside the commit
+  transaction and throttled, so they trail reality slightly even when
+  everything is healthy. See `Scriba.Watermark`.
+
+  ## `:watermark_status` — why there is no watermark
+
+  | Value | Meaning | `:watermark` | `:lag_ms` |
+  |---|---|---|---|
+  | `:ok` | The read succeeded and a watermark is recorded | the position | the lag, or `nil` if the source gave the event no timestamp |
+  | `:none` | The read succeeded and nothing is recorded | `nil` | `nil` |
+  | `:unavailable` | The read failed | `nil` | `nil` |
+  | `:not_tracked` | The projection has no repo to read a watermark from | `nil` | `nil` |
+
+  `:none` is where every projection starts, until it has committed something.
+  It is permanent for a source that does not report a watermark:
+  `Scriba.Source.Commanded` does, `Scriba.Test.Source` does not.
+
+  `:unavailable` describes the watermark read, not the projection. The other
+  fields do not depend on that read and are still accurate. The reason is
+  logged at `debug`.
+
+  `:not_tracked` is a projection whose target is not `Scriba.Target.Ecto` and
+  that was given no `:repo` of its own.
 
   ## Truncation
 
@@ -80,8 +99,12 @@ defmodule Scriba.Info do
     :stream_positions,
     :halt_reason,
     :watermark,
-    :lag_ms
+    :lag_ms,
+    :watermark_status
   ]
+
+  @typedoc "Whether the watermark was read, and if not, why there is none."
+  @type watermark_status :: :ok | :none | :unavailable | :not_tracked
 
   @type t :: %__MODULE__{
           name: String.t(),
@@ -93,6 +116,7 @@ defmodule Scriba.Info do
           stream_positions: %{String.t() => non_neg_integer()} | :truncated | nil,
           halt_reason: term() | nil,
           watermark: non_neg_integer() | nil,
-          lag_ms: non_neg_integer() | nil
+          lag_ms: non_neg_integer() | nil,
+          watermark_status: watermark_status()
         }
 end

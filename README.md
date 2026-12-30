@@ -652,6 +652,16 @@ store's head, which Commanded's adapter behaviour does not expose. An idle,
 fully caught-up projection therefore reports the age of the last event it
 saw, which is what you want when asking whether anything is still flowing.
 
+Both are `nil` when there is no watermark to report, and
+`info.watermark_status` says why:
+
+| `watermark_status` | Meaning |
+|---|---|
+| `:ok` | A watermark was read. |
+| `:none` | Nothing is recorded: the projection has not committed anything yet, or its source reports no watermark. |
+| `:unavailable` | The read failed. The rest of `info` is still accurate. |
+| `:not_tracked` | The projection has no repo to read a watermark from. |
+
 Both are written outside the commit transaction and throttled to roughly one
 write a second while events are in flight, flushing immediately once the
 projection catches up. They can lag what was applied; they cannot run ahead

@@ -97,6 +97,31 @@ defmodule Scriba.Watermark do
     end
   end
 
+  # The one place that decides what a failed watermark operation is: the call
+  # raised, or it exited. Most repo failures raise, including a pool that is
+  # already gone. The exit comes from a pool, repo or sandbox owner that dies
+  # while the call is waiting on it, and `rescue` alone does not see it.
+  #
+  # The reason is returned, not logged: how loud a failure should be differs
+  # between a caller that can report it in a return value and one that cannot.
+  # A throw is not a failure of the operation and passes through.
+  @doc false
+  @spec best_effort((-> result)) ::
+          {:ok, result} | {:error, {:raised, Exception.t()} | {:exited, term()}}
+        when result: term()
+  def best_effort(fun) do
+    {:ok, fun.()}
+  rescue
+    exception -> {:error, {:raised, exception}}
+  catch
+    :exit, reason -> {:error, {:exited, reason}}
+  end
+
+  @doc false
+  @spec format_failure({:raised, Exception.t()} | {:exited, term()}) :: String.t()
+  def format_failure({:raised, exception}), do: Exception.message(exception)
+  def format_failure({:exited, reason}), do: Exception.format_exit(reason)
+
   # `:utc_datetime_usec` is `timestamp` without a time zone in Postgres, and a
   # schemaless query has no field type to cast by, so Postgrex returns a
   # NaiveDateTime. Callers are promised a DateTime — including lag_ms/2, which

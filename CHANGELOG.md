@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `:watermark_status` on `Scriba.Info`, one of `:ok`, `:none`, `:unavailable`
+  or `:not_tracked`. A `nil` `:watermark` used to mean any of three things: the
+  projection has not committed anything yet, the read failed, or there is no
+  repo to read from. `:watermark` and `:lag_ms` are unchanged.
+
+### Changed
+
+- A watermark that cannot be read by the lag timer, or written by
+  `Scriba.Source.Commanded`, is logged when that starts and when it ends: one
+  line at `warning` with the reason, and one at `info` on recovery. The lag
+  timer used to log every failure at `debug`, and the source every failure at
+  `warning`.
+
+### Fixed
+
+- A watermark read or write no longer takes its caller down when the
+  connection pool, the repo or a sandbox owner dies while the call is waiting
+  on it. Such a call exits instead of raising, and only raised errors were
+  handled. The exit reached whoever called `Scriba.info/2`, killed the producer
+  in `Scriba.Source.Commanded`, and killed the Coordinator from its lag timer.
+  A Coordinator cannot start without its repo, so unless the repo was back at
+  once the restarts ran out and every projection on the node stopped. A
+  database that is unreachable, or a repo that is already stopped, raises and
+  was handled before.
+
+- `Scriba.info/2` reads the watermark through the repo the projection runs on.
+  For a projection given a `:repo` of its own beside a target other than
+  `Scriba.Target.Ecto`, it reported no watermark while the lag event carried
+  one.
+
 ## [0.2.2] - 2026-09-17
 
 Correctness fixes in the projection lifecycle, and a documentation pass that

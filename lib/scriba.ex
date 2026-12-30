@@ -38,6 +38,7 @@ defmodule Scriba do
 
   alias Scriba.Info
   alias Scriba.Projection.Coordinator
+  alias Scriba.Watermark
 
   @stream_position_truncation_limit 1000
 
@@ -173,6 +174,11 @@ defmodule Scriba do
   making no progress and needs a human. `:halt_reason` names the cause. This
   is the field to poll if you want to detect a stopped projection without
   subscribing to telemetry.
+
+  `:watermark` and `:lag_ms` say how far along the projection is and how far
+  behind. Both can be `nil` for different reasons, and `:watermark_status`
+  says which: `:ok | :none | :unavailable | :not_tracked`. `:unavailable`
+  means the read failed; the rest of the snapshot is still accurate.
   """
   @spec info(module() | String.t()) :: {:ok, Info.t()} | {:error, :not_found}
   def info(module_or_name)
@@ -506,7 +512,7 @@ defmodule Scriba do
         streams
       end
 
-    watermark = watermark_for(name, version, Map.get(status, :target))
+    {watermark_status, watermark} = watermark_for(name, version, watermark_repo(status))
 
     %Info{
       name: name,
@@ -518,31 +524,43 @@ defmodule Scriba do
       stream_positions: stream_positions,
       halt_reason: Map.get(status, :halt_reason),
       watermark: watermark && watermark.position,
+      watermark_status: watermark_status,
       lag_ms: lag_ms(watermark)
     }
   end
 
-  # Reading the watermark is a database round-trip, so it is best-effort: a
-  # repo that is momentarily unreachable should not stop info/2 reporting the
-  # status, which is the field an operator is most likely to be asking for.
-  defp watermark_for(name, version, target_spec) do
-    case Scriba.Position.resolve_repo([], target_spec) do
-      nil -> nil
-      repo -> Scriba.Watermark.get(repo, %{name: name, version: version})
-    end
-  rescue
-    # info/2's job is to answer about the projection, and :status is the field
-    # an operator is most likely asking for — a watermark read that fails must
-    # not take the whole answer with it. It is logged rather than swallowed,
-    # because a nil watermark otherwise reads as "nothing committed yet" when
-    # the truth may be "this repo is unreachable".
-    exception ->
-      Logger.debug(
-        "Scriba could not read the watermark for #{name} v#{version}: " <>
-          Exception.message(exception)
-      )
+  # Reading the watermark is a database round-trip, so it is best-effort:
+  # :status is the field an operator is most likely asking for, and a repo that
+  # is momentarily unreachable must not take the whole answer with it. The
+  # failure is reported in the result, because a nil watermark on its own reads
+  # as "nothing committed yet" when the truth may be "the read failed".
+  defp watermark_for(_name, _version, nil), do: {:not_tracked, nil}
 
-      nil
+  defp watermark_for(name, version, repo) do
+    projection = %{name: name, version: version}
+
+    case Watermark.best_effort(fn -> Watermark.get(repo, projection) end) do
+      {:ok, nil} ->
+        {:none, nil}
+
+      {:ok, watermark} ->
+        {:ok, watermark}
+
+      {:error, failure} ->
+        Logger.debug(
+          "Scriba could not read the watermark for #{name} v#{version}: " <>
+            Watermark.format_failure(failure)
+        )
+
+        {:unavailable, nil}
+    end
+  end
+
+  # The repo the projection itself runs on, so that info/2 and the lag timer
+  # read the same watermark. A projection can be given a repo of its own, which
+  # its target spec says nothing about.
+  defp watermark_repo(status) do
+    Map.get(status, :repo) || Scriba.Position.resolve_repo([], Map.get(status, :target))
   end
 
   defp lag_ms(%{occurred_at: %DateTime{} = occurred_at}) do

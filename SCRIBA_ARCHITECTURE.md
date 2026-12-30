@@ -211,8 +211,9 @@ create a different projection, almost always a bug.
 `Scriba.info/1` returns a `Scriba.Info` struct with `:name`, `:version`,
 `:status`, `:source`, `:target`, `:safe_position`, `:stream_positions`,
 `:halt_reason` (the cause when `:status` is `:halted`, `nil` otherwise),
-`:watermark` and `:lag_ms` (§8.5; both `nil` until the projection commits
-something, and for sources that report no watermark).
+`:watermark` and `:lag_ms` (§8.5; both `nil` when there is no watermark to
+report), and `:watermark_status`, which says why: `:ok`, `:none` (nothing
+recorded), `:unavailable` (the read failed) or `:not_tracked` (no repo).
 `:stream_positions` becomes `:truncated` above 1,000 streams. Throughput is
 not reported: Broadway's batch telemetry and the per-event `:stop` events
 already carry the rate.

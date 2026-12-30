@@ -90,7 +90,8 @@ defmodule Scriba.Source.Commanded do
   `:scriba_watermark` option it injects into every source's opts. A source
   that does not compute a contiguous position ignores it, and a failed write
   is logged rather than raised — the watermark is observability, and losing
-  one should not cost the projection.
+  one should not cost the projection. The log says when writes start failing
+  and when they work again, not each failure in between.
 
   ## Standby: what happens when another subscriber holds the name
 
@@ -182,7 +183,10 @@ defmodule Scriba.Source.Commanded do
       committed: MapSet.new(),
       # Throttle for the watermark write: the last position written, and when.
       watermark_written: 0,
-      watermark_written_at: nil
+      watermark_written_at: nil,
+      # Whether the last watermark write succeeded. Starts true so that the
+      # first failure is logged; see watermark_not_written/2.
+      watermark_writable: true
     ]
   end
 
@@ -193,6 +197,7 @@ defmodule Scriba.Source.Commanded do
   require Logger
 
   alias Scriba.Event
+  alias Scriba.Watermark
 
   # Built from string literals so Elixir's compiler does not treat these as
   # static module references — keeps compilation independent of `:commanded`.
@@ -641,23 +646,44 @@ defmodule Scriba.Source.Commanded do
     if position > state.watermark_written and (due? or caught_up?) do
       %{repo: repo, projection: projection} = state.watermark
 
-      try do
-        Scriba.Watermark.put(repo, projection, position, event.created_at)
-      rescue
-        # A watermark write is observability, not correctness. Losing one
-        # costs a stale number until the next write; taking the producer down
-        # over it would cost the projection.
-        exception ->
-          Logger.warning(
-            "Scriba could not persist the watermark for " <>
-              "#{projection.name} v#{projection.version}: #{Exception.message(exception)}"
-          )
-      end
+      # A watermark write is observability, not correctness. Losing one costs
+      # a stale number until the next write; taking the producer down over it
+      # would cost the projection.
+      write = fn -> Watermark.put(repo, projection, position, event.created_at) end
+
+      state =
+        case Watermark.best_effort(write) do
+          {:ok, :ok} -> watermark_written(state)
+          {:error, failure} -> watermark_not_written(state, failure)
+        end
 
       %{state | watermark_written: position, watermark_written_at: now}
     else
       state
     end
+  end
+
+  # Logged when it changes, not on every write: under load there is a write a
+  # second, and an outage would repeat the same line for as long as it lasts.
+  defp watermark_written(%{watermark_writable: true} = state), do: state
+
+  defp watermark_written(%{watermark: %{projection: projection}} = state) do
+    Logger.info(
+      "Scriba can persist the watermark again for #{projection.name} v#{projection.version}"
+    )
+
+    %{state | watermark_writable: true}
+  end
+
+  defp watermark_not_written(%{watermark_writable: false} = state, _failure), do: state
+
+  defp watermark_not_written(%{watermark: %{projection: projection}} = state, failure) do
+    Logger.warning(
+      "Scriba could not persist the watermark for " <>
+        "#{projection.name} v#{projection.version}: #{Watermark.format_failure(failure)}"
+    )
+
+    %{state | watermark_writable: false}
   end
 
   defp watermark_config(opts) do

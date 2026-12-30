@@ -6,6 +6,7 @@ defmodule Scriba.Projection.Coordinator do
   require Logger
 
   alias Scriba.Projection.Pipeline
+  alias Scriba.Watermark
 
   defstruct [
     :name,
@@ -37,7 +38,10 @@ defmodule Scriba.Projection.Coordinator do
     # pause has to be reapplied to the new producer, and a halt has to be
     # preserved rather than cleared by a restart nobody asked for. Reset to
     # `:running` once honoured.
-    ready_state: :running
+    ready_state: :running,
+    # Whether the last lag tick could read the watermark. Starts true so that
+    # the first failure is logged; see watermark_unreadable/2.
+    watermark_readable: true
   ]
 
   # Used only for the one-shot pipeline-pid lookup re-arm (see :state_timeout
@@ -106,7 +110,7 @@ defmodule Scriba.Projection.Coordinator do
   end
 
   @doc """
-  Returns `{:ok, %{state, name, version, source, target}}` for the running
+  Returns `{:ok, %{state, name, version, source, target, repo, halt_reason}}` for the running
   Coordinator, or `{:error, :not_found}` if no Coordinator is registered
   for `(name, version)`.
 
@@ -345,6 +349,7 @@ defmodule Scriba.Projection.Coordinator do
       version: data.version,
       source: data.source_spec,
       target: data.target_spec,
+      repo: data.repo,
       halt_reason: data.halt_reason
     }
 
@@ -373,10 +378,10 @@ defmodule Scriba.Projection.Coordinator do
   # in that state, so under load — exactly when lag matters — it would be
   # pushed back indefinitely and silently stop firing. §7.5.
   def handle_event(:info, :scriba_lag_tick, state, data) do
-    emit_lag(data, state)
+    data = emit_lag(data, state)
     schedule_lag_tick(data)
 
-    :keep_state_and_data
+    {:keep_state, data}
   end
 
   defp schedule_lag_tick(%{lag_interval: interval}) when interval in [0, nil], do: :ok
@@ -393,37 +398,55 @@ defmodule Scriba.Projection.Coordinator do
   # No event is emitted before the projection has committed anything. A lag
   # of zero and "nothing to report yet" are different statements, and a
   # measurement that conflates them would read as caught-up.
-  defp emit_lag(%{repo: nil}, _state), do: :ok
+  defp emit_lag(%{repo: nil} = data, _state), do: data
 
   defp emit_lag(data, state) do
     projection = %{name: data.name, version: data.version}
 
-    case Scriba.Watermark.get(data.repo, projection) do
-      %{position: position, occurred_at: %DateTime{} = occurred_at} ->
-        lag_ms = DateTime.utc_now() |> DateTime.diff(occurred_at, :millisecond) |> max(0)
+    case Watermark.best_effort(fn -> Watermark.get(data.repo, projection) end) do
+      {:ok, watermark} ->
+        execute_lag(watermark, projection, state)
+        watermark_readable(data)
 
-        :telemetry.execute(
-          [:scriba, :projection, :lag],
-          %{lag_ms: lag_ms, watermark: position},
-          %{projection: projection, status: state}
-        )
-
-      _ ->
-        :ok
+      {:error, failure} ->
+        watermark_unreadable(data, failure)
     end
-  rescue
-    # A metric must not take the projection down: this runs on a timer, the
-    # next tick is seconds away, and a repo that is briefly unreachable is not
-    # the projection's problem. But swallowing it silently would hide a
-    # misconfigured repo forever, so the reason is logged and the caller is
-    # left alone.
-    exception ->
-      Logger.debug(
-        "Scriba could not read the watermark for lag reporting: " <>
-          Exception.message(exception)
-      )
+  end
 
-      :ok
+  defp execute_lag(%{position: position, occurred_at: %DateTime{} = at}, projection, state) do
+    lag_ms = DateTime.utc_now() |> DateTime.diff(at, :millisecond) |> max(0)
+
+    :telemetry.execute(
+      [:scriba, :projection, :lag],
+      %{lag_ms: lag_ms, watermark: position},
+      %{projection: projection, status: state}
+    )
+  end
+
+  defp execute_lag(_no_lag_to_report, _projection, _state), do: :ok
+
+  # Logged when it changes, not on every tick: swallowing a failure would hide
+  # a misconfigured repo forever, and repeating it every five seconds would
+  # bury the line that says when the trouble started.
+  defp watermark_readable(%{watermark_readable: true} = data), do: data
+
+  defp watermark_readable(data) do
+    Logger.info(
+      "Scriba can read the watermark for lag reporting again for #{data.name} v#{data.version}"
+    )
+
+    %{data | watermark_readable: true}
+  end
+
+  defp watermark_unreadable(%{watermark_readable: false} = data, _failure), do: data
+
+  defp watermark_unreadable(data, failure) do
+    Logger.warning(
+      "Scriba could not read the watermark for lag reporting for " <>
+        "#{data.name} v#{data.version}: #{Watermark.format_failure(failure)}"
+    )
+
+    %{data | watermark_readable: false}
   end
 
   ## Helpers
