@@ -247,6 +247,71 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       assert Faults.remaining() == %{}
     end
 
+    # The Coordinator may be busy, for as long as a read of the watermark takes,
+    # when a Pipeline starts.
+    test "is reported with the reason it died of, however late the Coordinator is",
+         %{name: name} do
+      events = watch([@process_lost])
+      kill_processor_times(name, 1, 1)
+      start_projection(name)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      with_busy_coordinator(name, fn ->
+        replace_pipeline(name)
+        append(name, "s", 1..3)
+        Process.sleep(200)
+        refute Faults.remaining() == %{}
+      end)
+
+      assert settled(name, 3) == every_event_once(3)
+      assert [{_, _, %{reason: :killed}}] = seen(events)
+    end
+
+    test "is not a loss before the first handler has run", %{name: name} do
+      events = watch([@process_lost, @halted])
+      start_projection(name)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      for _ <- 1..6 do
+        with_busy_coordinator(name, fn ->
+          replace_pipeline(name)
+          send(self(), {:unwatched, GenServer.whereis(pipeline(name))})
+          kill_process(name, "Processor_default_0")
+          Process.sleep(50)
+        end)
+
+        assert_received {:unwatched, unwatched}
+
+        # The Coordinator replaces this Pipeline too. Stopping it here at the
+        # same moment would fail the test, not the projection.
+        assert H.wait_until(fn ->
+                 GenServer.whereis(pipeline(name)) not in [nil, unwatched] and
+                   status(name) == :running
+               end)
+      end
+
+      append(name, "s", 1..3)
+      assert settled(name, 3) == every_event_once(3)
+      assert seen(events) == []
+    end
+
+    test "is not waited for when the Coordinator dies first", %{name: name} do
+      start_projection(name)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      with_busy_coordinator(name, fn ->
+        replace_pipeline(name)
+        append(name, "s", 1..3)
+        Process.sleep(100)
+        name |> coordinator() |> Process.exit(:kill)
+      end)
+
+      # The processors are waiting for the Coordinator. Left alone they would do
+      # so until they are killed, after thirty seconds.
+      assert H.wait_until(fn -> map_size(applied(name)) == 3 end, 5_000)
+      assert applied(name) == every_event_once(3)
+    end
+
     test "is not reported when a failure led to it", %{name: name} do
       # Three replays within a second are more than Broadway lets a producer
       # restart, so it takes every process of the pipeline down and starts anew.
@@ -259,6 +324,31 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
       assert settled(name) == every_event_once()
       assert length(seen(events, @batch_failed)) == 4
       assert seen(events, @process_lost) == []
+    end
+  end
+
+  describe "while the watermark cannot be written" do
+    # Commits go on; only the table of the watermark is locked. The grace period
+    # is far shorter than the lock, so a source that reacts only once its writes
+    # are through is taken for one that does not replay.
+    for {place, failing} <- [{"early", 3}, {"late", 15}] do
+      test "a failed batch is replayed, and nothing halts (#{place} in the buffer)",
+           %{name: name} do
+        events = watch([@halted])
+        arm(name, unquote(failing), :transient)
+
+        with_locked_watermarks(fn ->
+          append(name, "s", 1..20)
+          start_projection(name, buffer_size: 500, replay_grace: 500)
+
+          assert H.wait_until(fn -> map_size(applied(name)) == 20 end, 5_000),
+                 "applied #{map_size(applied(name))} of 20, status #{status(name)}"
+        end)
+
+        assert settled(name) == every_event_once()
+        assert seen(events) == []
+        assert dead_letters(name) == 0
+      end
     end
   end
 
@@ -504,6 +594,65 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   defp status(name) do
     {:ok, %{status: status}} = Scriba.info(name, 1)
     status
+  end
+
+  defp coordinator(name),
+    do: GenServer.whereis(Scriba.Projection.Coordinator.via_tuple(name, 1))
+
+  # The Coordinator takes no message while `fun` runs.
+  defp with_busy_coordinator(name, fun) do
+    pid = coordinator(name)
+    :ok = :sys.suspend(pid)
+    fun.()
+    if Process.alive?(pid), do: :sys.resume(pid)
+  end
+
+  defp replace_pipeline(name) do
+    old = GenServer.whereis(pipeline(name))
+    :ok = Broadway.stop(old, :shutdown)
+
+    assert H.wait_until(fn ->
+             GenServer.whereis(pipeline(name)) not in [nil, old] and
+               Registry.lookup(Scriba.Internals.Registry, {name, 1, "Processor_default_0"}) != []
+           end)
+  end
+
+  defp kill_process(name, process) do
+    [{pid, _}] = Registry.lookup(Scriba.Internals.Registry, {name, 1, process})
+    Process.exit(pid, :kill)
+  end
+
+  defp with_locked_watermarks(fun) do
+    options = Keyword.take(DirectRepo.options(), ~w(hostname port username password database)a)
+    locker = start_supervised!({Postgrex, options}, id: :locker)
+    test = self()
+
+    holder =
+      spawn_link(fn ->
+        Postgrex.transaction(
+          locker,
+          fn connection ->
+            Postgrex.query!(connection, "LOCK scriba_watermarks IN ACCESS EXCLUSIVE MODE", [])
+            send(test, :locked)
+
+            receive do
+              :unlock -> :ok
+            end
+          end,
+          timeout: :infinity
+        )
+
+        send(test, :unlocked)
+      end)
+
+    assert_receive :locked, 5_000
+
+    try do
+      fun.()
+    after
+      send(holder, :unlock)
+      assert_receive :unlocked, 5_000
+    end
   end
 
   defp pipeline(name), do: {:via, Registry, {Scriba.Registry, {:pipeline, name, 1}}}
