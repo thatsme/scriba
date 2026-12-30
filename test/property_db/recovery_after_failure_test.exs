@@ -483,6 +483,9 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
         assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
         assert H.wait_until(fn -> waiting_for_the_database?(keeper(name)) end)
         :ok = stop_supervised(name)
+        # The registry forgets a process a moment after it ended.
+        registered = fn -> Registry.lookup(Scriba.Registry, {:coordinator, name, 1}) end
+        assert H.wait_until(fn -> registered.() == [] end)
         spawn_link(fn -> send(test, {:reset, Scriba.reset(name, repo: DirectRepo)}) end)
         Process.sleep(300)
       end)
