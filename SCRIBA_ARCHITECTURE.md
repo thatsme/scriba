@@ -1065,6 +1065,7 @@ scriba/
         ├── multi_key_collision_test.exs
         ├── sandbox_harness_test.exs
         ├── watermark_test.exs
+        ├── info_watermark_test.exs
         ├── lag_telemetry_test.exs
         ├── reset_test.exs
         ├── dead_letter_inspection_test.exs
@@ -1249,8 +1250,9 @@ Every release clears the same bar:
   a line of code that proves it. A document is never evidence for another
   document. Auditing only what changed is how a false claim survives a
   release: the documents drift against code they never mention.
-- `mix compile --warnings-as-errors`, `mix credo --strict` and
-  `mix dialyzer` are clean.
+- `mix compile --warnings-as-errors` and `mix dialyzer` are clean.
+  `mix credo --strict` reports nothing beyond the findings that
+  `mix scriba.gate` lists by name.
 - `mix test.all` passes with `SCRIBA_TEST_DB_*` configured, so the
   real-Postgres suite (§10) actually runs rather than skipping.
 - `mix docs` generates **no warnings**, and `mix hex.build` succeeds. This

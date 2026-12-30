@@ -11,8 +11,8 @@ defmodule Scriba.WatermarkUnavailableTest do
   the producer down.
   """
 
-  # Not async: `capture_log/2` sees every process, and these tests log the
-  # watermark warnings that other modules assert are absent.
+  # Not async: `capture_log/2` sees every process, and the tests about logging
+  # on the transition assert on every line that mentions a watermark.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog

@@ -45,12 +45,14 @@ and cut over in place. No read-model rebuild, no maintenance window.
 primitives — telemetry, dead-letter routing and inspection, retry policy,
 real pause/resume, lag reporting, multi-node standby — are in place.
 Property tests cover per-stream ordering, cursor/read-model consistency,
-and resume-from-cursor after a restart; fault injection against real
-Postgres covers the failure taxonomy; a separate harness (`bench/`)
-exercises acknowledgement, standby takeover and the watermark against a
-real event store. Effectively-once under injected crash schedules is
-enforced structurally rather than by a property test — see architecture
-§10.
+resume-from-cursor after a restart, and that no event is lost when up to
+three fail with others in flight — a failed commit, an exit, or a killed
+pipeline process. Failures that Postgres itself reports are tested for the
+integrity and structural classes; transient ones are simulated. A separate
+harness (`bench/`) exercises acknowledgement, standby takeover, the watermark
+and one failed commit against a real event store. Not covered by a property
+test: crashes that also hit the Coordinator or the source, and an outage of
+the database or the event store — see architecture §10.
 
 0.3.0 repairs a silent loss of events that affected 0.1.2 to 0.2.2 with a
 `:buffer_size` above 1; the [changelog](CHANGELOG.md) says what to do about it.
@@ -429,9 +431,10 @@ and in architecture §6.3. Highlights:
 [:scriba, :projection, :pipeline_process_lost]
 ```
 
-`:event :stop` fires once per successful handler invocation —
-counting these gives you exact "events processed" without doing
-position-arithmetic across streams. `:dead_letter` fires once per
+`:event :stop` fires each time a handler returns, whatever it returns:
+`{:error, _}` counts too, and so does every retry and every repetition after a
+replay. It counts handler calls, not events processed. `:dead_letter` fires
+once per
 dead-lettered event, with `projection: %{name, version}` plus `position`,
 `stream_id`, `event_type` and `error_kind` metadata for alerting.
 
@@ -709,10 +712,11 @@ Both are `nil` when there is no watermark to report, and
 | `:unavailable` | The read failed. The rest of `info` is still accurate. |
 | `:not_tracked` | The projection has no repo to read a watermark from. |
 
-Both are written outside the commit transaction and throttled to roughly one
-write a second while events are in flight, flushing immediately once the
-projection catches up. They can lag what was applied; they cannot run ahead
-of it. See `Scriba.Watermark` for why that direction is the safe one.
+The watermark is written outside the commit transaction and throttled to
+roughly one write a second while events are in flight, flushing immediately
+once the projection catches up. It can lag what was applied; it cannot run
+ahead of it. See `Scriba.Watermark` for why that direction is the safe one. Lag
+is not written: it is computed from the watermark each time it is read.
 
 ### Running on more than one node
 
