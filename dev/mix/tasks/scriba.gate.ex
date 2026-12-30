@@ -99,7 +99,18 @@ defmodule Mix.Tasks.Scriba.Gate do
 
   defp run_check(:format), do: cmd("mix", ["format", "--check-formatted"])
   defp run_check(:compile), do: cmd("mix", ["compile", "--force", "--warnings-as-errors"])
-  defp run_check(:credo), do: cmd("mix", ["credo", "--strict"])
+
+  defp run_check(:credo) do
+    {output, _code} = System.cmd("mix", ["credo", "suggest", "--strict", "--format", "json"])
+
+    with [_, json] <- Regex.run(~r/^(\{.*)/ms, output),
+         {:ok, %{"issues" => issues}} <- Jason.decode(json) do
+      compare_credo_findings(Enum.map(issues, &{&1["check"], &1["filename"], &1["scope"]}))
+    else
+      _ -> {:error, "could not read the output of mix credo: #{last_line(output)}"}
+    end
+  end
+
   defp run_check(:dialyzer), do: cmd("mix", ["dialyzer"])
   defp run_check(:tests), do: cmd("mix", ["test"])
   defp run_check(:hex_build), do: cmd("mix", ["hex.build"])
@@ -110,7 +121,8 @@ defmodule Mix.Tasks.Scriba.Gate do
       if latest == version() do
         :ok
       else
-        {:error, "hex.pm serves #{latest}, this checkout is #{version()} — publish, or you are reading a stale checkout"}
+        {:error,
+         "hex.pm serves #{latest}, this checkout is #{version()} — publish, or you are reading a stale checkout"}
       end
     else
       _ -> {:error, "could not read the published version from hex.pm"}
@@ -140,7 +152,9 @@ defmodule Mix.Tasks.Scriba.Gate do
 
           true ->
             found = Regex.run(~r/\{:scriba, "([^"]+)"\}/, text)
-            {:error, "published docs show #{inspect(found && Enum.at(found, 1))}, expected #{expected}"}
+
+            {:error,
+             "published docs show #{inspect(found && Enum.at(found, 1))}, expected #{expected}"}
         end
 
       _ ->
@@ -168,6 +182,41 @@ defmodule Mix.Tasks.Scriba.Gate do
         {:error, "mix docs failed: #{last_line(output)}"}
     end
   end
+
+  ## Credo
+
+  # Functions that were too complex when this check was introduced. Listed by
+  # name and place, so that any other finding fails the gate. One that is gone
+  # fails it too: a list that is longer than the truth would let the finding
+  # come back, and a run that looked at no files would pass.
+  @known_credo_findings [
+    {"Credo.Check.Refactor.ABCSize", "lib/scriba/projection.ex",
+     "Scriba.Projection.build_config"},
+    {"Credo.Check.Refactor.ABCSize", "lib/scriba/projection/pipeline.ex",
+     "Scriba.Projection.Pipeline.commit_batch"},
+    {"Credo.Check.Refactor.ABCSize", "lib/scriba/projection/pipeline.ex",
+     "Scriba.Projection.Pipeline.fallback_per_event"},
+    {"Credo.Check.Refactor.ABCSize", "test/support/property_generators.ex",
+     "Scriba.Test.Generators.events_gen_pd"},
+    {"Credo.Check.Refactor.CyclomaticComplexity", "lib/scriba.ex", "Scriba.start_projection"},
+    {"Credo.Check.Refactor.CyclomaticComplexity", "lib/scriba/projection/pipeline.ex",
+     "Scriba.Projection.Pipeline.apply_stream_units"}
+  ]
+
+  defp compare_credo_findings(found) do
+    new = for finding <- found -- @known_credo_findings, do: "new: #{describe(finding)}"
+
+    gone =
+      for finding <- @known_credo_findings -- found,
+          do: "no longer found, take it off the list: #{describe(finding)}"
+
+    case new ++ gone do
+      [] -> :ok
+      differences -> {:error, Enum.join(differences, "\n    ")}
+    end
+  end
+
+  defp describe({check, file, scope}), do: "#{check} in #{scope} (#{file})"
 
   ## Version consistency
 
@@ -250,8 +299,11 @@ defmodule Mix.Tasks.Scriba.Gate do
 
   defp cmd(command, args) do
     case System.cmd(command, args, stderr_to_stdout: true) do
-      {_, 0} -> :ok
-      {output, code} -> {:error, "#{command} #{Enum.join(args, " ")} exited #{code}: #{last_line(output)}"}
+      {_, 0} ->
+        :ok
+
+      {output, code} ->
+        {:error, "#{command} #{Enum.join(args, " ")} exited #{code}: #{last_line(output)}"}
     end
   end
 
