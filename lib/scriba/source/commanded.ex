@@ -87,7 +87,8 @@ defmodule Scriba.Source.Commanded do
   second calculation: it goes to `scriba_watermarks` (see `Scriba.Watermark`),
   throttled to at most one write a second while events are in flight and
   flushed immediately once the in-flight queue drains, so an idle projection
-  does not sit on a stale number.
+  does not sit on a stale number. Each write runs in a process of its own, one
+  at a time, so that a slow database does not keep this one waiting.
 
   The Pipeline supplies the repo and projection identity through a
   `:scriba_watermark` option it injects into every source's opts. A source
@@ -119,28 +120,28 @@ defmodule Scriba.Source.Commanded do
   — its pipeline is up and healthy — so the telemetry, not the status, is
   what distinguishes the node doing the work from the ones waiting.
 
-  Configuration errors are not retried. An application that is not running
-  or a store that cannot be reached raises, because retrying forever would
-  hide it.
+  Any other error is not a standby. An application that is not running or a
+  store that cannot be reached raises, a second after the attempt, and the
+  replacement tries again. The log shows one crash a second for as long as the
+  cause lasts, and the projection reports `:running` meanwhile.
 
-  ## Pause/resume memory caveat
+  ## When the subscription dies
+
+  The event store may run a subscription in a process of its own and not tell
+  the subscriber that it died. This producer monitors that process and ends
+  with it, no sooner than a second after it had subscribed. Its replacement
+  subscribes again and receives everything that was not acknowledged.
+
+  ## What a pause holds
 
   `pause/1` sets a `paused: true` flag — `handle_demand/2` returns no
   messages while paused, accumulating it in the state's `:demand`. The
-  Commanded subscription, however, **keeps pushing events** into the
-  source's `pending :queue` regardless of pause state (we don't
-  unsubscribe).
+  subscription is kept, so the event store goes on sending until
+  `:buffer_size` events are unacknowledged and then stops. That many events
+  at most are held in memory during a pause, however long it lasts.
 
-  Memory grows during pause, bounded by how many events the upstream
-  EventStore delivers in the pause window. For operator-driven pauses
-  (seconds to minutes on low-volume projections), this is fine. For
-  long pauses on high-throughput projections, this is a documented
-  sharp edge.
-
-  The cleaner alternative — unsubscribe on pause, re-subscribe on
-  resume from the current cursor — is v0.6 hardening territory and
-  changes EventStore subscription state in non-trivial ways. Out of
-  scope for now.
+  Keeping the subscription also means that no standby takes over a paused
+  projection.
   """
 
   @behaviour Scriba.Source
@@ -286,11 +287,6 @@ defmodule Scriba.Source.Commanded do
     {:producer, state}
   end
 
-  # Explicit failure handling. A bare `{:ok, sub} = ...` match here produces a
-  # MatchError in a :permanent producer — a crash loop whose message names
-  # neither the subscription nor the cause. The already-exists case is the
-  # documented migration path (old projector still running), so it gets a
-  # message that says what to do.
   # Backoff for the reap race described below. Cumulative ~1.5s, which is far
   # longer than a DOWN takes to process and far shorter than a human notices.
   @resubscribe_backoff [50, 100, 200, 400, 800]
@@ -504,9 +500,8 @@ defmodule Scriba.Source.Commanded do
   end
 
   def handle_info({:events, events}, state) do
-    # Subscription keeps pushing events into pending regardless of pause
-    # state. See moduledoc "Pause/resume memory caveat" for the v0.1
-    # tradeoff.
+    # Arrives during a pause too, up to `:buffer_size` events. See "What a
+    # pause holds" in the moduledoc.
     new_pending = Enum.reduce(events, state.pending, &:queue.in/2)
     dispatch(%{state | pending: new_pending})
   end

@@ -40,8 +40,8 @@ defmodule Scriba.Projection do
 
     * `:version` — `1`. Bump to run a new projection side-by-side with the
       old one (two modules, two version integers).
-    * `:partition_by` — `:stream_id`. **Only `:stream_id` is supported in
-      today.** Custom partitioners are not supported; passing anything else
+    * `:partition_by` — `:stream_id`. **Only `:stream_id` is supported.**
+      Custom partitioners are not supported; passing anything else
       raises at compile time.
     * `:handler` — `__MODULE__`. The module whose `handle/2` clauses the
       engine calls. Defaults to the module being `use`d.

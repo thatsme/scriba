@@ -45,6 +45,22 @@ with the stored cursor. See the README.
   ever while it reported `:running`. The pipeline is now restarted, with the
   same backoff as a failed commit.
 
+- **A projection could stop for good after an outage while it reported
+  `:running`.** EventStore runs a subscription in a process of its own, which
+  dies when a call times out, for instance while a database comes back. The
+  source was not told and did not look, so it waited for events that nobody
+  would send, until the projection was restarted by hand. It now watches that
+  process and subscribes again from the last acknowledgement. 0.2.2 is
+  affected, with any `:buffer_size`.
+
+- An attempt to subscribe that fails because the event store is not there is
+  repeated once a second. Three failures within a second used to use up a
+  restart budget, and a few rounds of that stopped every projection on the node.
+
+- The Coordinator no longer reads the watermark itself for the lag event. While
+  the database made that read wait, `Scriba.info/2`, `pause/2`, `resume/2` and
+  `stop/2` waited with it.
+
 - A replay that begins with events already committed no longer resets the
   backoff. Only a batch that moves a cursor does.
 

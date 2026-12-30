@@ -57,12 +57,9 @@ defmodule Scriba.Source do
       `start_link/1`. No growth during pause — the source simply stops
       consuming from its own queue.
 
-    * `Scriba.Source.Commanded`'s EventStore subscription keeps pushing
-      events into the source's `pending :queue`. Memory grows during
-      pause, bounded by however many events the upstream produces in the
-      pause window. This is a documented sharp edge. The
-      cleaner alternative — unsubscribe on pause, re-subscribe on resume
-      from the current cursor — is v0.6 hardening territory.
+    * `Scriba.Source.Commanded` keeps its subscription. The event store goes
+      on sending until `:buffer_size` events are unacknowledged, and the source
+      holds those until it is resumed.
 
   A pause lives in the producer, not in the Coordinator, so a Pipeline that
   dies while the projection is paused would otherwise come back emitting: its

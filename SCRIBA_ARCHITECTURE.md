@@ -255,8 +255,8 @@ pattern used by `commanded_ecto_projections`.
   separate projection that runs side-by-side with the old one until
   the user cuts over.
 
-Position is tracked per `(name, version)` pair. Telemetry tags carry
-both. The dashboard groups by name and shows versions as siblings.
+Position is tracked per `(name, version)` pair. Telemetry metadata carries
+both.
 
 ---
 
@@ -274,11 +274,12 @@ Scriba.Application
                 └── Scriba.Projection.Pipeline (Broadway)
 ```
 
-The top-level supervisor also creates three shared ETS tables before
+The top-level supervisor also creates four shared ETS tables before
 starting any child: the position cache (§8.3); `Scriba.Circuit`'s
 per-projection failure state, which must outlive a producer that dies
-deliberately on commit failure (§9); and `Scriba.Delivery`'s record of what
-has been resolved since the source last started over (§9.4). All are owned by
+deliberately on commit failure (§9); `Scriba.Delivery`'s record of what
+has been resolved since the source last started over (§9.4); and the
+watermark writes in progress (§8.5). All are owned by
 the supervisor process and live for the application's lifetime.
 
 ### 6.1 Why these choices
@@ -482,14 +483,18 @@ Keep the Coordinator's state struct **small**:
   worker_refs: map(),          # their monitors (§7.4)
   lost: {term(), reference() | nil} | nil,
                                # why one died, and in which delivery
+  watermark_readable: boolean(),
+                               # whether the last lag read succeeded
+  lag_reader: reference() | nil,
+                               # the lag read that is running (§8.5)
   ready_state: :running | :paused | :halted
                                # state a re-monitored Pipeline returns to;
                                # reset to :running once honoured (§7.2)
 }
 ```
 
-Position lives in Postgres + ETS. Metrics live in `:counters`.
-Neither belongs in the Coordinator.
+Position lives in Postgres + ETS and does not belong in the Coordinator.
+Metrics are not kept at all: telemetry events carry them out.
 
 ### 7.4 Pipeline supervision
 
@@ -536,7 +541,7 @@ For periodic timers in the Coordinator, use either:
   - `:erlang.start_timer/3` with explicit reference tracking.
 
 Both are independent of state-event flow. The send_after pattern is
-shorter and matches how Broadway emits its own periodic events.
+shorter, and is the one in use.
 
 ---
 
@@ -649,8 +654,9 @@ a lazy read on first use.
 
 There is no GenServer mediating position reads or writes. Workers
 write directly to Postgres (inside their Multi) and to the ETS cache.
-Readers (info, telemetry) read from ETS first, fall back to Postgres
-on miss.
+Dedup reads from ETS first and falls back to Postgres on a miss.
+`Scriba.info/2` reads its positions from ETS alone, so streams beyond the
+preload cap are absent from it until they are touched.
 
 ### 8.5 The contiguous watermark
 
@@ -673,6 +679,17 @@ run ahead of it. That asymmetry is the whole point: resuming from a stale
 watermark redelivers events that dedup absorbs, while resuming from one that
 ran ahead skips events that never committed. Only one of those is
 recoverable.
+
+**Nothing that decides waits for the watermark.** A write or a read can block
+for as long as the database makes it wait. The producer decides when to start
+over, and the Coordinator which delivery a lost process belongs to, whether a
+source replayed and when to halt; a late decision can be a wrong one. So each
+write and each lag read runs in a process of its own, monitored and not
+linked, one at a time and for at most a minute. While a write runs only the
+newest position is kept, and a lag tick that finds a read running does nothing.
+A write that outlives its producer is harmless, because `GREATEST` refuses to
+move the row backwards. `Scriba.reset/2` waits for writes running on its node,
+since one that ended later would put the deleted row back.
 
 The row also carries the `occurred_at` of the event at that position, which
 makes `now() - occurred_at` the projection's lag in time. Event-count lag is
@@ -771,8 +788,9 @@ without overriding backoff.
 
 **Telemetry:** each retry attempt re-invokes `:telemetry.span/3`,
 producing its own `:event :start` / `:event :stop` / `:event :exception`
-triple. Operators counting `:event :start` events per `event_id` can
-detect retry activity. There is no dedicated `:event :retry` event.
+triple. Operators counting `:event :start` events per
+`{stream_id, position}` can detect retry activity; the metadata carries no
+event id. There is no dedicated `:event :retry` event.
 
 **Dead-letter after exhaustion:** the final failure result (original
 `{:error, _}` or `{:exception, _, _}`) is what routes to dead-letter,
@@ -810,8 +828,8 @@ default.
 ### 9.3 Telemetry on dead-letter
 
 Emit `[:scriba, :projection, :dead_letter]` with metadata
-`{name, version, position, stream_id, event_type, error_kind}` so
-operators can alert on it.
+`projection` (name and version), `position`, `stream_id`, `event_type` and
+`error_kind`, so operators can alert on it.
 
 ---
 
@@ -854,14 +872,25 @@ Consequences:
   does so at every replay.
 - A source that does not start a new delivery (§13.1) leaves the projection
   standing. Thirty seconds after the backoff it halts with
-  `{:source_did_not_replay, module}`.
+  `{:source_did_not_replay, module}`. For `Scriba.Source.Commanded` the thirty
+  seconds begin five seconds later: one acknowledgement can be waiting for the
+  event store when the failure is reported, and that call takes up to five.
+  After a failure the source makes no further one.
 - A message without a number was not sent by the producer, for example one from
   `Broadway.push_messages/2`. It is not committed, and the projection halts with
   `{:unnumbered_message, details}`.
 
-What this does not cover is an event applied **twice**. The commit does not
-compare positions with the stored cursor, so a commit that is still running, or
-whose reply was lost, when its events are delivered again can be repeated.
+A delivery can also end while one of its commits is still running, when the
+subscription or the producer dies (§13.1). The same events then arrive again
+and pass dedup, because the cursor has not moved yet. Batches commit one at a
+time, so when their turn comes the running commit has ended: the batch
+processor compares them with the cursor cache once more, and leaves out what
+has been committed meanwhile.
+
+What this does not cover is an event applied **twice** when the cache does not
+know of its commit. The commit itself does not compare positions with the
+stored cursor. A commit whose reply was lost, or whose process or node was gone
+before it ended, can therefore be repeated.
 
 ## 10. Property tests
 
@@ -923,7 +952,8 @@ the resume-after-restart guarantee.
 
 `bench/test/` holds what needs a real *event store* rather than a real
 database: acknowledgement loss under a straggler, one failed commit with
-hundreds of events in flight, standby takeover, the watermark end to end,
+hundreds of events in flight, a subscription process that dies, standby
+takeover, the watermark end to end,
 subscription contention, and the `broadway_dashboard` integration.
 
 ### 10.5 Failures with events in flight
@@ -991,6 +1021,7 @@ scriba/
 ├── .credo.exs
 ├── .env.local.example
 ├── .formatter.exs
+├── .gitattributes
 ├── .gitignore
 ├── CHANGELOG.md
 ├── LICENSE                       # Apache-2.0
@@ -1131,6 +1162,15 @@ the message's status says what is asked:
 
 A source that breaks this duty stalls the projection, which then halts and
 names the source. It cannot make it lose events.
+
+A source also ends its producer when it can no longer receive events. The
+event store may run a subscription in a process of its own and not tell the
+subscriber that it died. `Scriba.Source.Commanded` monitors that process. When
+it dies, the delivery ends, so that nothing more of it is committed except by a
+commit already running, and the producer ends no sooner than one second after it
+had subscribed. An attempt to subscribe that fails for another reason than a
+taken name is likewise repeated once a second. Broadway gives up on a producer
+that dies three times within a second, so neither uses up a restart budget.
 
 #### Resume semantics on Pipeline restart
 

@@ -49,13 +49,16 @@ resume-from-cursor after a restart, and that no event is lost when up to
 three fail with others in flight — a failed commit, an exit, or a killed
 pipeline process. Failures that Postgres itself reports are tested for the
 integrity and structural classes; transient ones are simulated. A separate
-harness (`bench/`) exercises acknowledgement, standby takeover, the watermark
-and one failed commit against a real event store. Not covered by a property
-test: crashes that also hit the Coordinator or the source, and an outage of
-the database or the event store — see architecture §10.
+harness (`bench/`) exercises acknowledgement, standby takeover, the
+watermark, one failed commit and the death of a subscription against a real
+event store. Not covered by a property test: crashes that also hit the
+Coordinator or the source, and an outage of the database or the event store —
+see architecture §10.
 
 0.3.0 repairs a silent loss of events that affected 0.1.2 to 0.2.2 with a
 `:buffer_size` above 1; the [changelog](CHANGELOG.md) says what to do about it.
+It also repairs a projection that stood still, reporting `:running`, after its
+subscription had died in the event store.
 Still open: an event can be applied twice, see "Catch-up throughput depends on
 `:buffer_size`" below.
 
@@ -266,9 +269,9 @@ did not hold, and events could be lost: see the
 
 **What is not guaranteed yet is that an event is applied only once.** The
 commit does not compare an event's position with the stored cursor. If a
-commit is still running, or succeeded without the answer arriving, when its
-events are delivered again, they can be applied a second time. This can happen
-with any buffer size. Until then, a handler whose effect must not repeat needs
+commit succeeded but its answer did not arrive, or the process or node that
+started it was gone before it ended, its events are delivered again and can be
+applied a second time. This can happen with any buffer size. Until then, a handler whose effect must not repeat needs
 protection of its own, such as a unique key on the event id.
 
 A unique key has a price. It keeps the row single, but when an event is
@@ -519,10 +522,10 @@ source-pause signal is `send/2`, so by the time `pause/1` returns the
 signal is in the source's mailbox but the source's `handle_info`
 may not yet have run).
 
-A pause stops the source yielding; it does not stop the event store pushing.
-`Scriba.Source.Commanded`'s subscription keeps filling the producer's pending
-queue for the duration, so memory grows with whatever the upstream produces
-in the pause window. Pause to let a migration land, not as an off switch.
+A pause stops the source yielding; it does not end the subscription. The
+event store goes on sending until `:buffer_size` events are unacknowledged,
+and `Scriba.Source.Commanded` holds those until the projection is resumed. The
+subscription stays taken, so no other node takes over a paused projection.
 
 A pause survives a Pipeline restart — the Coordinator reapplies it to the
 replacement producer, which starts unpaused — but not a restart of the
@@ -542,7 +545,7 @@ matching-state error case as success.
 
 Re-raise is caught by Scriba, the exception is logged as a
 `:event :exception` telemetry event, and the event enters the retry
-loop. After retry exhaustion, the original exception's struct and
+loop. After retry exhaustion, the original exception's message and
 stacktrace are recorded in `scriba_dead_letters` with `error_kind`
 equal to the exception module name (e.g. `"Elixir.ArgumentError"`).
 
@@ -597,9 +600,10 @@ later batch commits before the event has been delivered again.
 > processes, also in random combinations
 > (`test/property_db/commit_order_after_failure_test.exs`,
 > `test/property_db/recovery_after_failure_test.exs`). **Against a real event
-> store only one case is tested**: a single transient commit failure with
-> `buffer_size: 500` (`bench/test/commit_order_after_failure_test.exs`). An
-> outage of the event store itself is not tested. `:integrity` and
+> store only two cases are tested**: a single transient commit failure with
+> `buffer_size: 500` (`bench/test/commit_order_after_failure_test.exs`), and a
+> subscription process that dies (`bench/test/subscription_loss_test.exs`). An
+> outage of the event store itself has no test. `:integrity` and
 > `:structural` are verified with errors that Postgres raised
 > (`test/property_db/e3_fault_injection_test.exs`); `:transient` is covered by
 > constructed errors, including the `57P01` a `docker stop` emits.
@@ -612,6 +616,15 @@ restarted, with the same backoff as a failed commit, and the event store sends
 them again. An event whose handler kills the process every time would repeat
 this for ever; after five losses in a row without a cursor moving, the
 projection halts with `{:pipeline_process_lost, reason}`.
+
+### The subscription dies in the event store
+
+EventStore runs a subscription in a process of its own, which can die without
+the subscriber being told, for instance when a call times out while a database
+comes back. `Scriba.Source.Commanded` watches that process, ends when it dies,
+and is replaced by a producer that subscribes again from the last
+acknowledgement, at most once a second. The projection reports `:running`
+throughout, and the log carries a warning.
 
 ### Source redelivers events the projection has already committed
 
@@ -647,9 +660,9 @@ mix bank.setup   # creates the database, runs migrations
 mix bank.demo    # opens 3 accounts, dispatches 50 random ops, prints balances
 ```
 
-The demo's wait-for-completion uses a telemetry counter on
-`:event :stop` — exactly the pattern you'd reach for in your own
-test code. See
+The demo waits with a telemetry counter on `:event :stop`. That event fires
+when a handler returns, which is before its batch commits, so a test that
+reads the read model has to wait for the rows themselves. See
 [`examples/bank/lib/mix/tasks/bank.demo.ex`](https://github.com/thatsme/scriba/blob/main/examples/bank/lib/mix/tasks/bank.demo.ex).
 
 The example app is **not** included in the Hex package tarball — these

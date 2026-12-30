@@ -8,8 +8,7 @@ defmodule Mix.Tasks.Bank.Demo do
     2. Start the Bank application (Repo + Commanded + projection).
     3. Open 3 accounts.
     4. Dispatch 50 random deposit/withdraw commands across them.
-    5. Poll `Scriba.info/1` until `safe_position == 53` — projection
-       has caught up.
+    5. Wait until 53 handler calls have returned, counted by telemetry.
     6. Print the final read-model state.
 
   Failure modes:
@@ -130,10 +129,11 @@ defmodule Mix.Tasks.Bank.Demo do
   # is its OWN last event's position, somewhere between K and N). The
   # min would settle below N. We'd time out.
   #
-  # Counting [:scriba, :projection, :event, :stop] telemetry events is
-  # exact: one event per handler invocation that succeeded. With no
-  # dead-letters and no :skip returns in this demo, the count reaches
-  # exactly @total_events when everything has committed.
+  # [:scriba, :projection, :event, :stop] fires each time a handler returns,
+  # whatever it returns. Nothing is retried or replayed in this demo, so the
+  # count reaches exactly @total_events. It says that every event was handled,
+  # not that it was committed: the last batch commits up to :batch_timeout
+  # later.
 
   defp start_event_counter do
     counter = :counters.new(1, [])

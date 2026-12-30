@@ -273,9 +273,8 @@ defmodule Scriba.Position do
         # applied, and the read model would absorb the second write silently
         # wherever the handler is not keyed on the event.
         #
-        # A plain read-then-write is enough: `Scriba.Partitioner` hashes each
-        # stream to a fixed partition, so one processor owns a given key and
-        # there is no competing writer to race with.
+        # A plain read-then-write is enough: the batch processor writes here, and
+        # there is one per projection.
         if position > :ets.lookup_element(@cache_table, key, 2, -1) do
           :ets.insert(@cache_table, {key, position})
         end
@@ -334,15 +333,7 @@ defmodule Scriba.Position do
   # It equals a true replay point only when every stream in the event store
   # has a committed row and there are fewer than @preload_cap of them.
   #
-  # Publishing it at 0.1.0 would put it in HexDocs for someone to build the
-  # v0.4 replica-resume path on, and removing it afterwards would be a
-  # breaking change. Keeping it internal now and promoting it later is purely
-  # additive. Given it cannot currently keep the promise its name makes, only
-  # one of those directions stays open.
-  #
-  # When v0.4 needs a real replay point it should be an uncapped
-  # MIN(position) aggregate against Postgres, which the
-  # (projection_name, projection_version) index already supports.
+  # The real replay point is the watermark: see Scriba.Watermark.
   @doc false
   @spec safe_position(name(), version()) :: position()
   def safe_position(name, version) do

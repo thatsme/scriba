@@ -22,8 +22,9 @@ defmodule Scriba.DeadLetter do
   All of them end up routed to a row in `scriba_dead_letters` with a serialized
   copy of the event and an error description. Per §9.2, the projection's
   position **advances past the dead-lettered event** — the projection does not
-  block. There is no replay function yet; replaying means reading the row and
-  re-dispatching the event yourself.
+  block. There is no replay function: a row records what failed, not a value
+  that can be dispatched again. Replaying means reading the event from the
+  source by its `:position`.
 
   Transient and structural commit failures are *not* dead-letter paths: a
   transient one replays the whole batch, a structural one halts the

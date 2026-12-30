@@ -303,8 +303,10 @@ Three things changed underneath, and all three can bite:
 `Repo.transaction/2` once per event. Scriba assembles up to `:batch_size`
 events (default 50, across streams) into a single `Ecto.Multi` and commits
 once. Your read-model writes and the cursor advance are still atomic — but
-a failure anywhere in the batch fails the whole batch, and all of its
-events are redelivered.
+a failure anywhere in the batch rolls the whole batch back. What follows
+depends on the failure: a transient one redelivers all of its events, an
+integrity one is repeated event by event so that only the offending event is
+dead-lettered, and a structural one halts the projection.
 
 **2. Multi keys must be unique per event.** The old docs used static atom
 keys (`:example_projection`) because each event had its own transaction. In
@@ -376,8 +378,8 @@ into your event metadata at dispatch time.
 ## Callbacks with no direct equivalent
 
 **`after_update/3`** — the nearest thing is telemetry, with a caveat about
-*when*. `[:scriba, :projection, :event, :stop]` fires per event but
-*before* the batch commits; `[:scriba, :projection, :batch, :stop]` fires
+*when*. `[:scriba, :projection, :event, :stop]` fires per handler call,
+retries included, and *before* the batch commits; `[:scriba, :projection, :batch, :stop]` fires
 after the commit, which is the semantic `after_update/3` had — but at batch
 granularity, without the per-event `changes` map. Side effects that must
 happen exactly once after a durable commit belong outside the projector
@@ -387,8 +389,10 @@ happen exactly once after a durable commit belong outside the projector
 the old handler's `error/3` typically stopped the projector on a bad event
 (blocking the whole projection until someone intervened), Scriba retries
 (3 attempts, exponential backoff, configurable via `:retry`) and then writes
-the event to `scriba_dead_letters` and **advances past it**. Your projection
-never blocks; a bad event becomes an alert, not an outage. Subscribe to
+the event to `scriba_dead_letters` and **advances past it**. A bad event
+does not block the projection; it becomes an alert, not an outage. A schema or
+permission that does not match the code does stop it, with
+`[:scriba, :projection, :halted]`. Subscribe to
 `[:scriba, :projection, :dead_letter]` and page on it.
 
 **`schema_prefix/1,2`** — no equivalent. You can still pass

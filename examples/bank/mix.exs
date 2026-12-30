@@ -34,9 +34,8 @@ defmodule Bank.MixProject do
   defp aliases do
     [
       # `mix bank.setup` chains ecto.create + ecto.migrate so a fresh
-      # clone runs the demo in two commands (mix deps.get; mix bank.demo
-      # — which calls bank.setup internally if needed). Kept as a
-      # standalone alias for users who want explicit control.
+      # clone needs one command before mix bank.demo, which does not
+      # migrate by itself: it stops and names this alias.
       "bank.setup": ["ecto.create", "ecto.migrate"]
     ]
   end

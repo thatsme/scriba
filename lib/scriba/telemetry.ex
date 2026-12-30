@@ -56,8 +56,9 @@ defmodule Scriba.Telemetry do
       `failure` is `{:integrity_wipeout, n}` rather than a SQLSTATE label.
       Neither replaying nor dead-lettering can resolve either, so the
       projection deliberately stops. **This one is a page, not a warning.** Nothing is
-      lost — no event is acknowledged and no cursor moves — but nothing
-      proceeds either until someone fixes the cause and restarts.
+      lost, because nothing in the failing batch is acknowledged, but nothing
+      proceeds either until someone fixes the cause and restarts. Events the
+      per-event pass had already committed stay committed.
 
       Three other causes have a `reason` of their own:
       `{:pipeline_process_lost, exit_reason}`, a pipeline process that died
@@ -131,7 +132,8 @@ defmodule Scriba.Telemetry do
   progress as well as alerting.
 
   Throughput has no event of its own: Broadway already emits one per batch,
-  and counting `[:scriba, :projection, :event, :stop]` gives the per-event
-  rate without Scriba adding a second number that can disagree.
+  and counting `[:scriba, :projection, :event, :stop]` gives the rate of
+  handler calls, retries and replays included, without Scriba adding a second
+  number that can disagree.
   """
 end

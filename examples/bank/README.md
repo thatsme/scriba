@@ -15,9 +15,10 @@ The shortest path to seeing Scriba work.
   declaration.
 - Real Commanded — events flow through `Commanded.Application`'s
   subscription machinery, the same path a production app uses.
-- Per-stream ordering: 3 accounts get interleaved deposits and
-  withdrawals; the read model converges to the correct balance for
-  each account, proving events on each stream are applied in order.
+- Several streams at once: 3 accounts get interleaved deposits and
+  withdrawals, and the read model ends with a balance for each. Additions give
+  the same sum in any order, so this does not prove per-stream ordering;
+  Scriba's own `test/property/ordering_test.exs` covers that.
 - Atomic read-model + cursor updates via `Scriba.Target.Ecto` — the
   Multi commit guarantees you never see a state where the balance
   advanced but Scriba's cursor didn't, or vice versa.
@@ -29,10 +30,10 @@ The shortest path to seeing Scriba work.
   forgets everything. See "Persistent event store" below for the
   10-line swap to `commanded_eventstore_adapter`.
 - Crash recovery. Scriba's PD3 property test covers cursor *resume* after a
-  clean restart, and `e3_fault_injection_test.exs` covers real Postgres
-  failures; recovery under *injected process crashes* is covered by
-  `bench/test/ack_loss_test.exs` against a real event store rather than by a
-  property test. The bank demo is about the happy path.
+  clean restart, `e3_fault_injection_test.exs` covers real Postgres failures,
+  and `recovery_after_failure_test.exs` covers killed pipeline processes.
+  `bench/test/` holds the tests against a real event store. The bank demo is
+  about the happy path.
 - Dead-letter routing and retries. Both are exercised by Scriba's
   test suite; this demo keeps the output clean.
 
@@ -91,12 +92,11 @@ throughput section).
 Negative balances are expected and intentional; the demo does not
 enforce an overdraft check.
 
-`Total events processed` (53 = 3 opens + 50 ops) is the count the
-projection handler committed. `Safe position` is the **minimum** cursor
-across the three account streams — it sits below the total because no
-single stream holds all 53 events, and it's the position a fresh replica
-could resume from without missing anything. Here that's 42, the lowest
-of the three per-account positions above.
+`Total events processed` (53 = 3 opens + 50 ops) counts handler calls that
+returned. `Safe position` is the **minimum** cursor across the three account
+streams — it sits below the total because no single stream holds all 53
+events. Here that's 42, the lowest of the three per-account positions above.
+It is not a position to resume from; that is `:watermark` in `Scriba.info/1`.
 
 ## What each file does
 
@@ -124,7 +124,8 @@ priv/
 └── repo/
     └── migrations/
         ├── 20260514000001_install_scriba.exs       # Scriba.Migrations.up()
-        └── 20260514000002_create_account_balances.exs
+        ├── 20260514000002_create_account_balances.exs
+        └── 20260916000001_add_scriba_watermarks.exs   # up(from: 1)
 ```
 
 ## Run `mix bank.reset` between custom experiments
@@ -135,8 +136,8 @@ the output reflects "this is what just happened" rather than
 
 If you want to manually inspect read-model state between custom
 command dispatches (e.g. via `iex -S mix`), `mix bank.reset` truncates
-`account_balances`, `scriba_positions`, and `scriba_dead_letters`
-without running the demo.
+`account_balances`, `scriba_positions`, `scriba_dead_letters` and
+`scriba_watermarks` without running the demo.
 
 ## Persistent event store
 

@@ -26,6 +26,8 @@ defmodule MyApp.Projections.OrdersV2 do
   def handle(%OrderPlaced{} = event, _meta) do
     {:insert, %OrderReadModelV2{id: event.order_id, status: "pending"}}
   end
+
+  def handle(_event, _meta), do: :skip
 end
 ```
 
@@ -115,9 +117,9 @@ again for every event in history. A rebuild is not a dry run.
 
 Scriba cannot detect this: a handler returning `{:multi, _}` can do anything
 inside it. If a projection has side effects, gate them on a flag the rebuild
-turns off, or move them out of the handler and drive them from
-`[:scriba, :projection, :event, :stop]` telemetry instead, where a rebuild
-can be filtered by projection version.
+turns off, or move them out of the projection and drive them from the read
+model. Telemetry is no substitute: `[:scriba, :projection, :event, :stop]`
+fires before the commit, and again for every retry and every replay.
 
 ### Dead letters are not replayed
 

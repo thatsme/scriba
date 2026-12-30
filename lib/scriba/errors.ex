@@ -44,9 +44,9 @@ defmodule Scriba.BatchCommitError do
   `Scriba.Source.Commanded` on an in-memory event store that follows the
   delivery rules of a persistent subscription, with real commits to Postgres.
 
-  Against a real event store it has been run for one case: a single transient
+  Against a real event store it is tested for one case: a single transient
   commit failure with `buffer_size: 500` (`bench/`). An outage of the event
-  store itself, as opposed to the database, remains unverified.
+  store itself, as opposed to the database, has no test.
   """
 
   defexception [:count, :reason]

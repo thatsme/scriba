@@ -15,7 +15,8 @@ the Coordinator, the source and the whole Pipeline at random.
 
 v0.1 ships PD2 + PD3 + the fast-suite dedup integration test. Together
 with the read-model `event_id` PK rejecting duplicates pre-commit, those
-**structurally enforce** exactly-once-under-crash by composition:
+**structurally enforce** exactly-once-under-crash by composition. Without such
+a key an event can be applied twice (architecture §9.4):
 
 | Layer | Guarantee |
 |---|---|

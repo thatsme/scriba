@@ -67,8 +67,9 @@ defmodule Scriba.Target do
   > The replay half of this — source refuses to ack, forces redelivery, dedup
   > filters what committed — is tested with `Scriba.Source.Commanded` and real
   > commits on an in-memory event store, for every failure class. Against a
-  > real event store it is tested for one transient commit failure. An outage
-  > of the event store itself is unverified. See `Scriba.BatchCommitError`.
+  > real event store it is tested for one transient commit failure and for a
+  > subscription process that dies. An outage of the event store itself has no
+  > test. See `Scriba.BatchCommitError`.
 
   ## stream_advances invariant
 
@@ -125,11 +126,9 @@ defmodule Scriba.Target do
   table as a per-event failure, with `error_kind` `"invalid_return"`.
 
   This exists so a malformed handler return cannot reach `c:apply_batch/6`.
-  If it does, Multi assembly raises outside the target's own
-  `case repo.transaction(...)`, Broadway fails the whole batch, and the source
-  refuses to acknowledge it — correct behaviour for a commit failure, but a
-  permanent crash loop when the cause is one deterministic bad return that
-  will fail identically on every redelivery.
+  There it fails the whole batch with an error that `Scriba.Failure` does not
+  recognise, and one bad return halts the projection instead of being
+  dead-lettered.
 
   Keep it total and side-effect free: it runs once per event.
   """

@@ -5,8 +5,8 @@ defmodule Scriba.Info do
   ## Population
 
   `Scriba.info/2` populates every field it can when it finds a registered
-  Coordinator: `:name`, `:version` and the position fields
-  (`:safe_position`, `:stream_positions`) come from the position cache;
+  Coordinator: `:safe_position` and `:stream_positions` come from the
+  position cache;
   `:status`, `:source` and `:target` come from the Coordinator's status
   call; `:watermark` and `:lag_ms` are read from `scriba_watermarks`, and
   `:watermark_status` says how that read went.
@@ -28,8 +28,9 @@ defmodule Scriba.Info do
   dead-lettering can resolve — a missing column, a missing privilege, or a
   batch in which every attempted write failed on integrity grounds. It has
   stopped acknowledging events and will not move again until the cause is
-  fixed and the projection restarted. Nothing is lost: no event is
-  acknowledged and no cursor advances.
+  fixed and the projection restarted. Nothing is lost: nothing in the failing
+  batch is acknowledged. Events that were committed one by one before the halt
+  stay committed.
 
   Less often it is not the schema: a pipeline process died five times in a row
   without progress, a custom source did not send its events again after a
@@ -50,8 +51,7 @@ defmodule Scriba.Info do
   rough "how far behind is the laggard" figure. It reads **too high** in two
   ways: the cache preloads at most 10,000 streams, and streams this
   projection has never written to contribute nothing at all. Do not resume a
-  replica from it. A real replay point is v0.4 work and needs an uncapped
-  `MIN(position)` aggregate against Postgres.
+  replica from it; `:watermark` is the number for that.
 
   ## `:watermark` and `:lag_ms` — how far along, and how far behind
 

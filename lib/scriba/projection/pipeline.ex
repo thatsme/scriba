@@ -984,14 +984,10 @@ defmodule Scriba.Projection.Pipeline do
   # define their own. A whitelist in the Pipeline would foreclose that.
   #
   # Why this check exists at all: without it a malformed return reaches
-  # apply_batch/6 and raises during Multi assembly, *outside* that function's
-  # `case repo.transaction(...)`. Broadway fails the whole batch and the
-  # source correctly refuses to acknowledge it — but the cause is one
-  # deterministic bad return, so every redelivery reproduces it exactly. The
-  # projection crash-loops forever on a single event, with no dead letter and
-  # no progress. Rejecting it here makes it a per-event dead letter with the
-  # cursor advancing past it, which is what a user bug in one handler clause
-  # deserves.
+  # apply_batch/6 and fails the whole batch there, with an error nobody
+  # recognises, which halts the projection over a single event. Rejecting it
+  # here makes it a per-event dead letter with the cursor advancing past it,
+  # which is what a user bug in one handler clause deserves.
   defp dead_letter?(result, target_module) do
     failure_shape?(result) or not target_accepts?(target_module, result)
   end
