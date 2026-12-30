@@ -86,10 +86,19 @@ defmodule Scriba.Projection.Pipeline do
         handler: handler,
         repo: repo,
         retry: retry_config,
-        watched: watched
+        watched: watched,
+        reaction_time: reaction_time(source_module)
       }
     )
     |> watch_workers(name, version, parallelism, watched)
+  end
+
+  # Announced on top of the backoff, so that the grace period of a source starts
+  # only when it can have reacted. A custom source has none.
+  defp reaction_time(source) do
+    if Code.ensure_loaded?(source) and function_exported?(source, :reaction_time, 0),
+      do: source.reaction_time(),
+      else: 0
   end
 
   # The Coordinator watches the processes that hold events between the producer
@@ -530,7 +539,7 @@ defmodule Scriba.Projection.Pipeline do
     case Delivery.fail(name, version, Delivery.delivery(message)) do
       {:first, producer} ->
         delay = Scriba.Circuit.record_transient(name, version)
-        Coordinator.expect_replay(name, version, producer, delay)
+        Coordinator.expect_replay(name, version, producer, delay + ctx.reaction_time)
 
         Logger.warning(
           "Scriba projection #{name} v#{version}: a batch was not resolved, and nothing " <>

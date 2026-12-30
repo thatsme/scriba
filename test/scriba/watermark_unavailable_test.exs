@@ -34,17 +34,17 @@ defmodule Scriba.WatermarkUnavailableTest do
     def query!(_sql, _params), do: raise("query failed")
   end
 
-  # Fails or answers as the test process says. The callbacks under test are
-  # called directly, so they run in that process.
+  # Fails or answers as the test says. The callbacks under test are called
+  # directly, in the test process; the repo is called from another one.
   defmodule SwitchableRepo do
     @moduledoc false
     def one(_query), do: answer(nil)
     def query!(_sql, _params), do: answer(:ok)
 
-    def fail(failing?), do: Process.put(__MODULE__, failing?)
+    def fail(failing?), do: :persistent_term.put(__MODULE__, failing?)
 
     defp answer(value) do
-      if Process.get(__MODULE__), do: raise("query failed"), else: value
+      if :persistent_term.get(__MODULE__, false), do: raise("query failed"), else: value
     end
   end
 
@@ -190,6 +190,32 @@ defmodule Scriba.WatermarkUnavailableTest do
     end
   end
 
+  describe "a watermark operation in a process of its own" do
+    test "ends, whatever becomes of the one that started it" do
+      test = self()
+
+      owner =
+        spawn(fn ->
+          send(test, {:task, Watermark.start_task(fn -> Process.sleep(:infinity) end, 200)})
+        end)
+
+      assert_receive {:task, {task, _monitor}}
+      owner_monitor = Process.monitor(owner)
+      assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _}
+      assert Process.alive?(task)
+
+      monitor = Process.monitor(task)
+      assert_receive {:DOWN, ^monitor, :process, ^task, reason}, 1_000
+      assert Watermark.task_result(reason) == {:error, {:exited, :killed}}
+    end
+
+    test "passes on what it returned" do
+      {_pid, monitor} = Watermark.start_task(fn -> :read end)
+      assert {:DOWN, _, :process, _, reason} = assert_down(monitor)
+      assert Watermark.task_result(reason) == {:ok, :read}
+    end
+  end
+
   # Runs `fun` with the repo failing or answering, and returns its result with
   # the watermark lines it logged.
   defp log_of(failing?, fun) do
@@ -205,7 +231,18 @@ defmodule Scriba.WatermarkUnavailableTest do
     assert {:keep_state, new_data} =
              Coordinator.handle_event(:info, :scriba_lag_tick, :running, data)
 
+    # A second tick starts no second read.
+    assert {:keep_state, ^new_data} =
+             Coordinator.handle_event(:info, :scriba_lag_tick, :running, new_data)
+
+    down = assert_down(new_data.lag_reader)
+    assert {:keep_state, new_data} = Coordinator.handle_event(:info, down, :running, new_data)
     new_data
+  end
+
+  defp assert_down(monitor) do
+    assert_receive {:DOWN, ^monitor, :process, _pid, _reason} = down, 1_000
+    down
   end
 
   # The source acknowledges to the event store before it writes the watermark, so
@@ -245,6 +282,9 @@ defmodule Scriba.WatermarkUnavailableTest do
     state = %{state | in_flight: :queue.from_list([{event.event_number, event}])}
 
     assert {:noreply, [], new_state} = CommandedSource.handle_info({:scriba_ack, [event]}, state)
+
+    down = assert_down(new_state.watermark_writer)
+    assert {:noreply, [], new_state} = CommandedSource.handle_info(down, new_state)
     new_state
   end
 

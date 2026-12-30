@@ -22,7 +22,9 @@ defmodule Scriba.Reset do
   drops its position-cache entries. Returns the rows removed per table.
   """
   @spec run(module(), projection(), keyword()) :: counts()
-  def run(repo, %{name: name, version: version}, opts \\ []) do
+  def run(repo, %{name: name, version: version} = projection, opts \\ []) do
+    Scriba.Watermark.await_writers(projection)
+
     counts = %{
       positions: delete_from(repo, "scriba_positions", name, version),
       watermark: delete_from(repo, "scriba_watermarks", name, version),

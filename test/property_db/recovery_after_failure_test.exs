@@ -18,12 +18,14 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
   @moduletag :capture_log
   @moduletag timeout: 600_000
 
+  alias Scriba.Projection.Coordinator
   alias Scriba.Projection.Supervisor, as: ProjSup
   alias Scriba.Test.BufferedEventStore
   alias Scriba.Test.DirectRepo
   alias Scriba.Test.Faults
   alias Scriba.Test.PropertyDbHelpers, as: H
   alias Scriba.Test.RequeueingSource
+  alias Scriba.Watermark
 
   @batch_failed [:scriba, :source, :batch, :failed]
   @halted [:scriba, :projection, :halted]
@@ -352,6 +354,124 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
     end
   end
 
+  describe "while the table of the watermark is locked" do
+    test "the source reacts to a failed batch at once", %{name: name} do
+      events = watch([@batch_failed])
+
+      with_locked_watermarks(fn ->
+        start_projection(name, buffer_size: 500)
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
+        producer = producer(name)
+        monitor = Process.monitor(producer)
+
+        arm(name, 5, :transient)
+        append(name, "s", 5..6)
+        assert H.wait_until(fn -> length(seen(events)) == 1 end)
+        assert_receive {:DOWN, ^monitor, :process, ^producer, _reason}, 2_000
+      end)
+
+      assert settled(name, 6) == every_event_once(6)
+    end
+
+    test "the Coordinator answers", %{name: name} do
+      start_projection(name, lag_interval: 20)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      with_locked_watermarks(fn ->
+        Process.sleep(100)
+        started = System.monotonic_time(:millisecond)
+        assert :ok = Coordinator.pause(name, 1)
+        assert :ok = Coordinator.resume(name, 1)
+        assert :ok = Coordinator.stop(name, 1)
+        assert System.monotonic_time(:millisecond) - started < 2_000
+      end)
+    end
+
+    # A process is lost, the batch it was part of fails, and the source has
+    # started over long before the lag read ends. The loss belongs to the
+    # delivery that failed, so it is no failure of its own.
+    test "a lost process is attributed to the delivery it died in", %{name: name} do
+      events = watch([@process_lost])
+      start_projection(name, lag_interval: 20)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      with_locked_watermarks(fn ->
+        Process.sleep(100)
+        arm(name, 2, kills_processor_and_fails(name))
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> map_size(applied(name)) == 4 end)
+        Process.sleep(200)
+      end)
+
+      assert settled(name, 4) == every_event_once(4)
+      Process.sleep(200)
+      assert seen(events) == []
+    end
+
+    test "a loss is counted before the progress that follows it", %{name: name} do
+      events = watch([@halted])
+      start_projection(name, lag_interval: 20)
+      assert H.wait_until(fn -> status(name) == :running end)
+
+      with_locked_watermarks(fn ->
+        Process.sleep(100)
+        arm(name, 2, kills_processor_and_fails(name))
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> map_size(applied(name)) == 4 end)
+        Process.sleep(200)
+      end)
+
+      assert settled(name, 4) == every_event_once(4)
+      Process.sleep(200)
+
+      # Four losses in a row do not halt a projection. A fifth would.
+      kill_processor_times(name, 5, 4)
+      append(name, "s", 5..6)
+      assert settled(name, 6) == every_event_once(6)
+      assert seen(events) == []
+    end
+
+    test "a write outlives its producer, and moves nothing backwards", %{name: name} do
+      start_projection(name, buffer_size: 500)
+      projection = %{name: name, version: 1}
+
+      with_locked_watermarks(fn ->
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
+        assert [writer] = Watermark.writers(projection)
+
+        producer = producer(name)
+        Process.exit(producer, :kill)
+        assert H.wait_until(fn -> producer(name) not in [nil, producer] end)
+        assert Process.alive?(writer)
+
+        append(name, "s", 5..8)
+        assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 8 end)
+      end)
+
+      assert H.wait_until(fn -> Watermark.writers(projection) == [] end)
+      assert %{position: 8} = Watermark.get(DirectRepo, projection)
+    end
+
+    test "reset waits for a write that is still running", %{name: name} do
+      start_projection(name, buffer_size: 500)
+      test = self()
+
+      with_locked_watermarks(fn ->
+        append(name, "s", 1..4)
+        assert H.wait_until(fn -> BufferedEventStore.checkpoint(App, name) == 4 end)
+        assert :ok = Coordinator.stop(name, 1)
+        assert [_writer] = Watermark.writers(%{name: name, version: 1})
+        spawn_link(fn -> send(test, {:reset, Scriba.reset(name, repo: DirectRepo)}) end)
+        refute_receive {:reset, _}, 200
+      end)
+
+      assert_receive {:reset, {:ok, %{positions: 1, watermark: 1}}}, 5_000
+      assert Watermark.get(DirectRepo, %{name: name, version: 1}) == nil
+    end
+  end
+
   test "a message that did not come from the source is not handled, and halts the projection",
        %{name: name} do
     Process.register(self(), Recording)
@@ -605,6 +725,16 @@ defmodule Scriba.PropertyDb.RecoveryAfterFailureTest do
     :ok = :sys.suspend(pid)
     fun.()
     if Process.alive?(pid), do: :sys.resume(pid)
+  end
+
+  defp producer(name), do: Scriba.Projection.Pipeline.get_producer_pid(name, 1)
+
+  # In the commit, so that the batch fails right after the process died.
+  defp kills_processor_and_fails(name) do
+    fn ->
+      kill_process(name, "Processor_default_0")
+      exit(:injected)
+    end
   end
 
   defp replace_pipeline(name) do

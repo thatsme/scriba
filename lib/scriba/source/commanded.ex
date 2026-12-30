@@ -165,6 +165,8 @@ defmodule Scriba.Source.Commanded do
       # nil when the source runs outside a pipeline (unit tests), or against
       # a target with no repo.
       :watermark,
+      # The projection this source feeds; nil outside a pipeline.
+      :projection,
       # The live subscription, once acquired. nil while standing by.
       subscription: nil,
       # Attempts made since the last successful subscribe; drives the retry
@@ -184,9 +186,14 @@ defmodule Scriba.Source.Commanded do
       # Event numbers whose batch committed but which cannot be acknowledged
       # yet, because an earlier event has not. See ack_contiguous/1.
       committed: MapSet.new(),
-      # Throttle for the watermark write: the last position written, and when.
+      # Throttle for the watermark write: the last position handed over to be
+      # written, and when.
       watermark_written: 0,
       watermark_written_at: nil,
+      # The monitor of the write that is running, and the position and event
+      # time to write after it. Only the newest is kept.
+      watermark_writer: nil,
+      watermark_next: nil,
       # Whether the last watermark write succeeded. Starts true so that the
       # first failure is logged; see watermark_not_written/2.
       watermark_writable: true
@@ -199,6 +206,7 @@ defmodule Scriba.Source.Commanded do
 
   require Logger
 
+  alias Scriba.Delivery
   alias Scriba.Event
   alias Scriba.Watermark
 
@@ -268,7 +276,8 @@ defmodule Scriba.Source.Commanded do
       # batch-processor process, not here, so it needs an address to signal
       # when a batch fails to commit. Carried in every message's ack_ref.
       producer: self(),
-      watermark: watermark_config(opts)
+      watermark: watermark_config(opts),
+      projection: get_in(opts, [:scriba_watermark, :projection])
     }
 
     {:producer, state}
@@ -459,17 +468,36 @@ defmodule Scriba.Source.Commanded do
 
   # Acks routed here from ack/3, which runs in a batch processor and cannot
   # acknowledge on its own behalf (see the comment there). Events arrive in
-  # commit order; they are acked in that order. A failure to ack is not
-  # recoverable from here and must not take the producer down — the event
-  # simply stays unacknowledged and is redelivered after a restart, which is
-  # the same outcome as a crash between commit and ack.
+  # commit order; they are acked in that order. The call is not protected: if
+  # the event store does not answer it in time, or is gone, this process exits.
+  # What was not acknowledged is redelivered to its replacement, which is the
+  # same outcome as a crash between commit and ack.
+  #
+  # Once the delivery has failed, nothing is acknowledged any more. Each of
+  # these calls can take seconds, and the message that ends this process may be
+  # waiting behind many of them. The events come back and are recognised as
+  # committed.
   def handle_info({:scriba_ack, events}, state) do
-    committed =
-      Enum.reduce(events, state.committed, fn event, set ->
-        MapSet.put(set, event.event_number)
-      end)
+    if delivery_failed?(state) do
+      {:noreply, [], state}
+    else
+      committed =
+        Enum.reduce(events, state.committed, fn event, set ->
+          MapSet.put(set, event.event_number)
+        end)
 
-    {:noreply, [], ack_contiguous(%{state | committed: committed})}
+      {:noreply, [], ack_contiguous(%{state | committed: committed})}
+    end
+  end
+
+  def handle_info({:DOWN, writer, :process, _, reason}, %{watermark_writer: writer} = state) do
+    state =
+      case Watermark.task_result(reason) do
+        {:ok, :ok} -> watermark_written(state)
+        {:error, failure} -> watermark_not_written(state, failure)
+      end
+
+    {:noreply, [], write_next_watermark(%{state | watermark_writer: nil})}
   end
 
   def handle_info(:scriba_pause, state) do
@@ -604,7 +632,20 @@ defmodule Scriba.Source.Commanded do
     end
   end
 
+  # How long this process can take to react to a failed batch, apart from the
+  # backoff it is told to wait: one acknowledgement may be on its way, and both
+  # Commanded adapters make that a `GenServer.call/2` with the default timeout.
+  # Added to the time after which the projection halts because its source did
+  # not replay, so that no value of the grace period can be shorter.
+  @doc false
+  def reaction_time, do: 5_000
+
   ## Internals
+
+  defp delivery_failed?(%{projection: nil}), do: false
+
+  defp delivery_failed?(%{projection: %{name: name, version: version}}),
+    do: Delivery.failed_from?(name, version, self())
 
   # Acknowledges the longest run of committed events starting at the oldest
   # unacknowledged one, and nothing past a gap.
@@ -660,24 +701,28 @@ defmodule Scriba.Source.Commanded do
         now - state.watermark_written_at >= @watermark_interval_ms
 
     if position > state.watermark_written and (due? or caught_up?) do
-      %{repo: repo, projection: projection} = state.watermark
-
-      # A watermark write is observability, not correctness. Losing one costs
-      # a stale number until the next write; taking the producer down over it
-      # would cost the projection.
-      write = fn -> Watermark.put(repo, projection, position, event.created_at) end
-
-      state =
-        case Watermark.best_effort(write) do
-          {:ok, :ok} -> watermark_written(state)
-          {:error, failure} -> watermark_not_written(state, failure)
-        end
-
-      %{state | watermark_written: position, watermark_written_at: now}
+      write_next_watermark(%{
+        state
+        | watermark_next: {position, event.created_at},
+          watermark_written: position,
+          watermark_written_at: now
+      })
     else
       state
     end
   end
+
+  # A watermark write is observability, not correctness. Losing one costs a
+  # stale number until the next write. It may therefore neither take this
+  # process down nor keep it waiting: a failed batch has to be reacted to at
+  # once.
+  defp write_next_watermark(%{watermark_writer: nil, watermark_next: {position, at}} = state) do
+    %{repo: repo, projection: projection} = state.watermark
+    writer = Watermark.start_put(repo, projection, position, at)
+    %{state | watermark_writer: writer, watermark_next: nil}
+  end
+
+  defp write_next_watermark(state), do: state
 
   # Logged when it changes, not on every write: under load there is a write a
   # second, and an outage would repeat the same line for as long as it lasts.
