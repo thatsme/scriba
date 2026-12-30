@@ -13,8 +13,9 @@ Repairs a silent loss of events, and keeps a projection running when its
 watermark cannot be read or written. No migration is needed. A custom source
 has a new duty after a failure, which is why this is not a patch release.
 
-An event can still be applied twice: the commit does not compare its position
-with the stored cursor. See the README.
+An event can still be applied twice when the answer to its commit is lost, or
+when a second node commits it: the commit does not compare its position with the
+stored cursor. See the README.
 
 ### Fixed
 
@@ -53,13 +54,30 @@ with the stored cursor. See the README.
   process and subscribes again from the last acknowledgement. 0.2.2 is
   affected, with any `:buffer_size`.
 
-- An attempt to subscribe that fails because the event store is not there is
-  repeated once a second. Three failures within a second used to use up a
-  restart budget, and a few rounds of that stopped every projection on the node.
+- An attempt to subscribe that fails because the event store is not there no
+  longer ends the producer. It is repeated on the schedule a standby follows: at
+  once, every second for half a minute, then about once a minute. Three failures
+  within a second used to use up a restart budget, and a few rounds of that
+  stopped every projection on the node.
 
-- The Coordinator no longer reads the watermark itself for the lag event. While
-  the database made that read wait, `Scriba.info/2`, `pause/2`, `resume/2` and
-  `stop/2` waited with it.
+- **An event that was being committed when it was delivered again was applied
+  twice.** That happens when the producer is replaced while a commit runs.
+  Whether an event was already committed is now decided right before its batch
+  commits; the check before the handler only spares the handler's work. 0.2.2 is
+  affected, with any `:buffer_size`.
+
+- **An event that failed on integrity grounds could halt the projection instead
+  of being dead-lettered.** `scriba_dead_letters.error_kind` holds 64 characters,
+  and a long name of a constraint or an exception does not fit. Such a kind is
+  now shortened, to the same value every time, and `error_message` begins with
+  the whole one. The shortened value is also what telemetry and
+  `Scriba.dead_letter_stats/2` report. 0.2.2 is affected.
+
+- The database can no longer keep the Coordinator or the producer waiting over
+  the watermark. While it made a read for the lag event wait, `Scriba.info/2`,
+  `pause/2`, `resume/2` and `stop/2` waited with it, and a write kept the producer
+  from reacting to a failed batch. Each projection now has a supervised process
+  that does this work and nothing else.
 
 - A replay that begins with events already committed no longer resets the
   backoff. Only a batch that moves a cursor does.
@@ -104,11 +122,19 @@ with the stored cursor. See the README.
   events.
 - Messages pushed into a pipeline with `Broadway.push_messages/2` are not
   committed, and halt the projection.
-- A watermark that cannot be read by the lag timer, or written by
-  `Scriba.Source.Commanded`, is logged when that starts and when it ends: one
-  line at `warning` with the reason, and one at `info` on recovery. The lag
-  timer used to log every failure at `debug`, and the source every failure at
-  `warning`.
+- `[:scriba, :source, :standby]` fires for every failed attempt to subscribe, not
+  only when another subscriber holds the name, and `:reason` says why. A failure
+  that is permanent, such as an option the event store refuses, is retried too
+  instead of crashing the projection. The log says it once, at `warning`.
+- `[:scriba, :projection, :event, :skipped]` with reason `:dedup` can follow the
+  `:start` and `:stop` of the same event, when it was found committed only right
+  before its batch.
+- `[:scriba, :projection, :lag]` is not emitted at a tick at which the
+  Coordinator does not answer within a second.
+- A watermark that cannot be read for the lag event, or written, is logged when
+  that starts and when it ends: one line at `warning` with the reason, and one at
+  `info` on recovery. The lag timer used to log every failure at `debug`, and the
+  source every failure at `warning`.
 
 ## [0.2.2] - 2026-09-17
 

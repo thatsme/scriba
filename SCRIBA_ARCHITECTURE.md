@@ -46,19 +46,21 @@ goes wrong."*
 
 **Out of scope** (do not build, do not stub, do not "leave room for"):
 
-- LiveView dashboard (v0.2). Note: not built, and not planned.
+- LiveView dashboard. Not built, and not planned.
   `broadway_dashboard` discovers Scriba's pipelines through
   `Broadway.all_running/0` and accepts their `{:via, Registry, ...}` names,
   so the page exists already; the ecosystem ships operational UIs as
   companion packages (`oban_web`, `broadway_dashboard`) rather than inside
   the library.
-- Lag/throughput metrics beyond raw telemetry events (v0.2). Note: lag
+- Lag/throughput metrics beyond raw telemetry events. Note: lag
   shipped after v0.1 as `[:scriba, :projection, :lag]` (§8.5), on the
   `send_after` cadence §7.5 describes. Throughput did not and will not have
   an event of its own — Broadway's batch telemetry and the per-event `:stop`
   events already carry the rate, and a second number could disagree with
   them.
-- Online rebuild, shadow targets, swap (v0.4)
+- Online rebuild, shadow targets, swap. Planned, not built. What exists is the
+  procedure in `REBUILDING.md`. A `rebuild` or a `swap!` function is not part of
+  the plan and will not exist (§4).
 - Sources whose position is not a global, monotonic integer. Dedup, cursor
   monotonicity, the watermark and `:start_from` all rest on `:position`
   ordering (`Scriba.Event`); a store with commit/prepare pairs or a vector
@@ -70,8 +72,8 @@ goes wrong."*
   implementation's assumptions — which is how the acknowledgement defect
   fixed in 0.1.3 survived a green suite. Another adapter gets built when
   someone needs one, with them.
-- Multi-target fan-out (v0.5)
-- Backpressure tuning knobs beyond Broadway defaults (v0.6). Note: since
+- Multi-target fan-out. Planned, not built.
+- Backpressure tuning knobs beyond Broadway defaults. Planned, not built. Since
   0.1.2 the source forwards `:buffer_size`, `:concurrency_limit` and
   `:partition_by` to the event store subscription. That is pass-through to
   the adapter, not a knob Scriba implements, and it was added because the
@@ -231,7 +233,8 @@ test-time only, additive, and free to grow. It runs handlers and commits
 through the configured target without a pipeline, and deliberately does not
 reimplement the pipeline's retry, dead-letter or dedup decisions.
 
-There is no `rebuild` or `swap!` function, and there will not be.
+There is no `rebuild` or `swap!` function, and there will not be, also not when
+the online rebuild that §2 lists as planned is built.
 Rebuilding is a procedure over the `(name, version)` mechanism (§5),
 documented in `REBUILDING.md`: a new version runs side by side, and cutting
 over is the application's choice of which read model to query — it is the
@@ -271,15 +274,16 @@ Scriba.Application
         └── per projection (added via Scriba.start_projection/1):
             └── Scriba.Projection.Supervisor (rest_for_one)
                 ├── Scriba.Projection.Coordinator (gen_statem)
-                └── Scriba.Projection.Pipeline (Broadway)
+                ├── Scriba.Projection.Pipeline (Broadway)
+                └── Scriba.Projection.WatermarkKeeper (GenServer; none
+                    for a projection without a repo)
 ```
 
-The top-level supervisor also creates four shared ETS tables before
+The top-level supervisor also creates three shared ETS tables before
 starting any child: the position cache (§8.3); `Scriba.Circuit`'s
 per-projection failure state, which must outlive a producer that dies
-deliberately on commit failure (§9); `Scriba.Delivery`'s record of what
-has been resolved since the source last started over (§9.4); and the
-watermark writes in progress (§8.5). All are owned by
+deliberately on commit failure (§9); and `Scriba.Delivery`'s record of what
+has been resolved since the source last started over (§9.4). All are owned by
 the supervisor process and live for the application's lifetime.
 
 ### 6.1 Why these choices
@@ -292,7 +296,10 @@ the supervisor process and live for the application's lifetime.
 - **`rest_for_one` for the per-projection subtree.** If the
   Coordinator dies (state corruption), the pipeline must restart
   with it. If the pipeline dies, the Coordinator survives — its
-  internal lifecycle state is intact.
+  internal lifecycle state is intact. The watermark process is last because
+  nothing depends on it: when it dies it is restarted alone. Its crashes count
+  against the same budget as every other restart in the subtree, 30 in 60
+  seconds, and a database that fails, blocks or is gone does not make it crash.
 - **`gen_statem` for the Coordinator** with `:handle_event_function`
   callback mode and `:state_enter`. Pipeline start and stop live in the
   command handlers, not in entry hooks; the only `:enter` clause that does
@@ -310,6 +317,7 @@ the supervisor process and live for the application's lifetime.
 
 Coordinators register as `{:via, Registry, {Scriba.Registry, {:coordinator, name, version}}}`.
 Broadway pipelines register as `{:via, Registry, {Scriba.Registry, {:pipeline, name, version}}}`.
+Watermark processes register as `{:via, Registry, {Scriba.Registry, {:watermark, name, version}}}`.
 Per-projection supervisors register as
 `{:via, Registry, {Scriba.Registry, {:projection_supervisor, name, version}}}`.
 Broadway's own internal processes use `Scriba.Internals.Registry` instead,
@@ -332,12 +340,12 @@ already emits the rate — and adding one here means amending §2 first.
 | `[:scriba, :projection, :started]` | `Scriba.Projection.Coordinator` (first `:initializing → :running`, fires once per Coordinator-process lifetime; Pipeline DOWN→re-running does NOT re-fire) | `system_time` | `projection` |
 | `[:scriba, :projection, :paused]` | `Scriba.Projection.Coordinator` (on `:running → :paused`, after source pause signal sent) | `system_time` | `projection` |
 | `[:scriba, :projection, :resumed]` | `Scriba.Projection.Coordinator` (on `:paused → :running`, after source resume signal sent) | `system_time` | `projection` |
-| `[:scriba, :projection, :event, :skipped]` | `handle_message/3` (no handler ran) | `system_time` | `projection`, `reason` (`:dedup` or `:handler`), `event_type`, `stream_id`, `position` |
+| `[:scriba, :projection, :event, :skipped]` | `handle_message/3`; for `:dedup` also `handle_batch/4`, right before the commit (§9.4), in which case the handler had run | `system_time` | `projection`, `reason` (`:dedup` or `:handler`), `event_type`, `stream_id`, `position` |
 | `[:scriba, :projection, :cache_initialized]` | `Scriba.Position.init_cache/3` | `wiped_count`, `preloaded_count` | `name`, `version`, `source` |
-| `[:scriba, :source, :standby]` | the source, when a subscribe attempt finds the name held by another subscriber (any other error raises) | `attempt`, `retry_in_ms` | `subscription`, `reason` |
+| `[:scriba, :source, :standby]` | the source, on each failed subscribe attempt; `reason` is `:subscription_already_exists` when another subscriber holds the name, and whatever the event store or the call failed with otherwise | `attempt`, `retry_in_ms` | `subscription`, `reason` |
   | `[:scriba, :source, :subscribed]` | the source, on acquiring the subscription | `attempts` | `subscription` |
   | `[:scriba, :source, :batch, :failed]` | the source's acknowledger (a batch did not commit; nothing was acknowledged) | `count` | `subscription`, `reason` |
-| `[:scriba, :projection, :lag]` | `Scriba.Projection.Coordinator`, on a `send_after` timer (`:lag_interval`, default 5s, `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
+| `[:scriba, :projection, :lag]` | `Scriba.Projection.WatermarkKeeper`, on a `send_after` timer (`:lag_interval`, default 5s, `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
   | `[:scriba, :projection, :halted]` | `handle_batch/4` — a structural failure, a batch in which every attempted write failed on integrity grounds, or a message that did not come from the source; `Scriba.Projection.Coordinator` — a pipeline process lost five times in a row, or a source that did not replay (§9.4) | `system_time` | `projection`, `reason`, `failure` (a SQLSTATE label, or a description of the cause) |
 | `[:scriba, :projection, :batch, :held_back]` | `handle_batch/4`, once per batch that holds events sent after a failure or arriving after a halt | `count` | `projection`, `reason` (`:replay` or `:halted`) |
 | `[:scriba, :projection, :pipeline_process_lost]` | `Scriba.Projection.Coordinator`, when a processor, the batcher or the batch processor died and no failure had been reported for that delivery | `system_time`, `restart_in_ms` | `projection`, `reason` (the exit reason) |
@@ -351,8 +359,8 @@ Conventions:
   re-raises after emission, so Broadway still observes the failure and
   marks the message. Retry and dead-letter routing wrap **outside** this
   span, intercepting before Broadway's default failure path.
-- Neither dedup nor a `:skip` handler return emits the per-event span —
-  there was no handler call to measure. Both emit
+- An event that dedup stops before its handler emits no per-event span —
+  there was no handler call to measure. Dedup and a `:skip` handler return emit
   `[:scriba, :projection, :event, :skipped]` instead, distinguished by
   `reason` (`:dedup` or `:handler`). Skip is the only outcome that leaves
   no other trace, so without this event the conservation identity
@@ -472,7 +480,6 @@ Keep the Coordinator's state struct **small**:
   parallelism: pos_integer(),
   repo: module(),
   supervisor_pid: pid() | nil,
-  lag_interval: non_neg_integer(),   # 0 disables the lag tick
   pipeline_pid: pid() | nil,
   pipeline_ref: reference() | nil,
   started: boolean(),          # gates once-per-lifetime :started telemetry
@@ -483,10 +490,6 @@ Keep the Coordinator's state struct **small**:
   worker_refs: map(),          # their monitors (§7.4)
   lost: {term(), reference() | nil} | nil,
                                # why one died, and in which delivery
-  watermark_readable: boolean(),
-                               # whether the last lag read succeeded
-  lag_reader: reference() | nil,
-                               # the lag read that is running (§8.5)
   ready_state: :running | :paused | :halted
                                # state a re-monitored Pipeline returns to;
                                # reset to :running once honoured (§7.2)
@@ -516,9 +519,9 @@ purpose, and its end is a replay.
 
 ### 7.5 Periodic timers — `state_timeout` is the wrong primitive
 
-This note is what the lag reporter is built on — `handle_event(:info,
-:scriba_lag_tick, ...)` in the Coordinator uses `Process.send_after/3` for
-exactly the reason below.
+The Coordinator has no periodic timer. The one the projection needs, for the
+lag event, belongs to the watermark process (§8.5). This note says why adding
+one here would go wrong.
 
 `gen_statem`'s `state_timeout` action **resets on every event in that
 state**. The Coordinator already uses `state_timeout` for the
@@ -541,7 +544,7 @@ For periodic timers in the Coordinator, use either:
   - `:erlang.start_timer/3` with explicit reference tracking.
 
 Both are independent of state-event flow. The send_after pattern is
-shorter, and is the one in use.
+shorter.
 
 ---
 
@@ -669,10 +672,10 @@ gap beneath it.
 
 The source computes it: `Scriba.Source.Commanded` already derives exactly
 this number to acknowledge safely (§13.1), so persisting it is a write, not a
-second calculation. That write happens **outside** the commit transaction and
-is throttled — roughly one per second while events are in flight, flushed
-immediately once the queue drains, so an idle projection does not sit on a
-stale number.
+second calculation. The projection's watermark process writes it, **outside**
+the commit transaction and throttled — roughly one per second while events are
+in flight, flushed immediately once the queue drains, so an idle projection does
+not sit on a stale number.
 
 Consequently the stored watermark can trail what was applied and can never
 run ahead of it. That asymmetry is the whole point: resuming from a stale
@@ -683,13 +686,29 @@ recoverable.
 **Nothing that decides waits for the watermark.** A write or a read can block
 for as long as the database makes it wait. The producer decides when to start
 over, and the Coordinator which delivery a lost process belongs to, whether a
-source replayed and when to halt; a late decision can be a wrong one. So each
-write and each lag read runs in a process of its own, monitored and not
-linked, one at a time and for at most a minute. While a write runs only the
-newest position is kept, and a lag tick that finds a read running does nothing.
-A write that outlives its producer is harmless, because `GREATEST` refuses to
-move the row backwards. `Scriba.reset/2` waits for writes running on its node,
-since one that ended later would put the deleted row back.
+source replayed and when to halt; a late decision can be a wrong one. So one
+supervised process per projection, `Scriba.Projection.WatermarkKeeper`, does
+all of this work and nothing else (§6):
+
+- The producer sends it the acknowledged position and goes on. Positions that
+  arrive while a write runs wait, and only the furthest of them is written
+  next. The throttle and the record of what was written are kept there, not in
+  the producer.
+- It reads the watermark on a timer for `[:scriba, :projection, :lag]`, and asks
+  the Coordinator for the `status` in that event. A Coordinator that does not
+  answer within a second costs that one event.
+- A failure is logged when it starts and when it ends.
+
+A position is lost when its write fails, or when the process is being restarted
+as it is sent. Nothing repeats it: the stored watermark stays behind until the
+next event is acknowledged. `watermark_status: :ok` in `Scriba.info/2` therefore
+means that the read succeeded, not that the number is current. A late write is
+harmless, because `GREATEST` refuses to move the row backwards.
+
+`Scriba.reset/2` asks the process of a stopped projection to finish first, since
+a write that ended after the row was deleted would put it back. When the
+projection's processes are gone there is nobody to ask: a write that was running
+died with them, and Postgrex (0.22.1) asks the database to cancel the statement.
 
 The row also carries the `occurred_at` of the event at that position, which
 makes `now() - occurred_at` the projection's lag in time. Event-count lag is
@@ -752,6 +771,12 @@ CREATE TABLE scriba_dead_letters (
   occurred_at timestamp(6) NOT NULL DEFAULT now()   -- Ecto :utc_datetime_usec
 );
 ```
+
+`error_kind` can contain the name of a constraint or of an exception. One longer
+than 64 characters is shortened: its first 53 characters, `...`, and eight digits
+of a hash of the whole. The same kind always gives the same value, in the table,
+in telemetry and in `Scriba.dead_letter_stats/2`, and `error_message` then begins
+with the whole one.
 
 ### 9.1 Retry policy
 
@@ -882,15 +907,20 @@ Consequences:
 
 A delivery can also end while one of its commits is still running, when the
 subscription or the producer dies (§13.1). The same events then arrive again
-and pass dedup, because the cursor has not moved yet. Batches commit one at a
-time, so when their turn comes the running commit has ended: the batch
-processor compares them with the cursor cache once more, and leaves out what
-has been committed meanwhile.
+and pass the check before the handler, because the cursor has not moved yet.
 
-What this does not cover is an event applied **twice** when the cache does not
-know of its commit. The commit itself does not compare positions with the
-stored cursor. A commit whose reply was lost, or whose process or node was gone
-before it ended, can therefore be repeated.
+**Whether an event was already committed is therefore decided in the batch
+processor, immediately before its batch commits.** Commits are serialised
+there, so by then the running one has ended. The check before the handler asks
+the same question with the same function, and is an optimisation: it spares the
+handler its work. Events found committed are left out and the rest of the batch
+commits. An event left out counts as resolved, so it leaves no gap, and is
+reported as `[:scriba, :projection, :event, :skipped]` with reason `:dedup`.
+
+The decision is exact for one node and for commits whose outcome is known. It
+does not cover a commit whose answer was lost, or whose process was gone before
+it ended, and not a second node: the commit itself does not compare positions
+with the stored cursor. In those cases an event can be applied **twice**.
 
 ## 10. Property tests
 
@@ -1059,7 +1089,8 @@ scriba/
 │   │   ├── projection/
 │   │   │   ├── supervisor.ex     # rest_for_one per projection
 │   │   │   ├── coordinator.ex    # gen_statem
-│   │   │   └── pipeline.ex       # Broadway module
+│   │   │   ├── pipeline.ex       # Broadway module
+│   │   │   └── watermark_keeper.ex  # writes the watermark, emits the lag (§8.5)
 │   │   ├── source.ex             # behaviour
 │   │   ├── source/
 │   │   │   └── commanded.ex
@@ -1100,6 +1131,7 @@ scriba/
         ├── lag_telemetry_test.exs
         ├── reset_test.exs
         ├── dead_letter_inspection_test.exs
+        ├── dead_letter_kind_test.exs
         ├── position_repo_test.exs
         └── test_helpers_test.exs
 ```
@@ -1168,9 +1200,17 @@ event store may run a subscription in a process of its own and not tell the
 subscriber that it died. `Scriba.Source.Commanded` monitors that process. When
 it dies, the delivery ends, so that nothing more of it is committed except by a
 commit already running, and the producer ends no sooner than one second after it
-had subscribed. An attempt to subscribe that fails for another reason than a
-taken name is likewise repeated once a second. Broadway gives up on a producer
-that dies three times within a second, so neither uses up a restart budget.
+had subscribed. Broadway gives up on a producer that dies three times within a
+second: it supervises producers with two restarts a second for each of them,
+which is not configurable (Broadway 1.3.0).
+
+An attempt to subscribe that fails does not end the producer, whatever the
+reason. There is one schedule for repeating it, the one a standby follows (see
+below): five attempts within about 1.5 seconds, thirty a second apart, then about
+one a minute. An event store that comes back later than that is therefore
+noticed up to about a minute later. An attempt can also succeed after the
+producer gave up waiting for the answer; the event store's `{:subscribed, _}`
+message is then taken for the answer.
 
 #### Resume semantics on Pipeline restart
 
@@ -1342,8 +1382,7 @@ are non-negotiable architectural commitments:
   understand a single event's flow from source to target.
 - "Helpful" defaults that hide important failure modes (e.g. silent
   retry forever, swallowed exceptions, magic position recovery).
-- Premature performance optimization. Correctness first; the
-  benchmarks happen in v0.6.
+- Premature performance optimization. Correctness first.
 - Compile-time projection registration. Projections are added at
   runtime via `start_projection/1`. The application supervisor knows
   nothing about user projections.

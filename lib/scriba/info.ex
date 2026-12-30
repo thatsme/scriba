@@ -69,7 +69,7 @@ defmodule Scriba.Info do
 
   | Value | Meaning | `:watermark` | `:lag_ms` |
   |---|---|---|---|
-  | `:ok` | The read succeeded and a watermark is recorded | the position | the lag, or `nil` if the source gave the event no timestamp |
+  | `:ok` | The read succeeded and a watermark is recorded. It says nothing about how current it is | the position | the lag, or `nil` if the source gave the event no timestamp |
   | `:none` | The read succeeded and nothing is recorded | `nil` | `nil` |
   | `:unavailable` | The read failed | `nil` | `nil` |
   | `:not_tracked` | The projection has no repo to read a watermark from | `nil` | `nil` |

@@ -142,7 +142,8 @@ writing to a second table, which is what step 1 already describes. The swap
 is the application choosing which table to read, and it is the application
 that knows when that is safe. Putting either inside the library would mean
 Scriba deciding when your reads can move, with less information than you
-have.
+have. The roadmap lists online rebuild as planned work; a `rebuild` or a `swap!`
+function will not be part of it.
 
 **Enforcing errors during a rebuild.** Other projection engines skip poison
 events while live and stop on them while rebuilding, on the grounds that a

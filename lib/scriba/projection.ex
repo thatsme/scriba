@@ -49,9 +49,9 @@ defmodule Scriba.Projection do
       `:retry` (default 3 attempts with `[100, 1000, 10_000]` ms backoff;
       `retry: false` for a single attempt) — pass through to the batcher and
       the retry layer respectively. See `SCRIBA_ARCHITECTURE.md` §9.1.
-    * `:lag_interval` (default `5_000` ms, `0` disables) — how often the
-      Coordinator emits `[:scriba, :projection, :lag]`. On a timer rather
-      than on traffic, so an idle projection still reports.
+    * `:lag_interval` (default `5_000` ms, `0` disables) — how often
+      `[:scriba, :projection, :lag]` is emitted. On a timer rather than on
+      traffic, so an idle projection still reports.
 
   ## `handle/2` callback contract
 

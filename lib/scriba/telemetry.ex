@@ -13,17 +13,17 @@ defmodule Scriba.Telemetry do
   | `[:scriba, :projection, :event, :start]` | `Scriba.Projection.Pipeline` (via `:telemetry.span/3`) | `monotonic_time`, `system_time` | `projection`, `event_type`, `stream_id`, `position`, `telemetry_span_context` |
   | `[:scriba, :projection, :event, :stop]` | same | `duration`, `monotonic_time` | same as `:start` |
   | `[:scriba, :projection, :event, :exception]` | same | `duration`, `monotonic_time` | start metadata + `kind`, `reason`, `stacktrace` |
-  | `[:scriba, :projection, :event, :skipped]` | the Pipeline (no handler ran) | `system_time` | `projection`, `reason` (`:dedup` or `:handler`), `event_type`, `stream_id`, `position` |
+  | `[:scriba, :projection, :event, :skipped]` | the Pipeline (before the handler or, for `:dedup`, also right before the commit) | `system_time` | `projection`, `reason` (`:dedup` or `:handler`), `event_type`, `stream_id`, `position` |
   | `[:scriba, :projection, :batch, :stop]` | `Scriba.Projection.Pipeline.handle_batch/4` (manual emit, success branch only) | `duration`, `batch_size` | `projection` |
   | `[:scriba, :projection, :dead_letter]` | `Scriba.Projection.Pipeline.handle_batch/4` (one per dead-lettered event, after Multi commit) | `system_time` | `projection`, `position`, `stream_id`, `event_type`, `error_kind` |
   | `[:scriba, :projection, :started]` | `Scriba.Projection.Coordinator` (first `:initializing → :running`, once per process lifetime) | `system_time` | `projection` |
   | `[:scriba, :projection, :paused]` | `Scriba.Projection.Coordinator` (on `:running → :paused` transition, after source pause signal sent) | `system_time` | `projection` |
   | `[:scriba, :projection, :resumed]` | `Scriba.Projection.Coordinator` (on `:paused → :running` transition, after source resume signal sent) | `system_time` | `projection` |
   | `[:scriba, :projection, :cache_initialized]` | `Scriba.Position.init_cache/3` | `wiped_count`, `preloaded_count` | `name`, `version`, `source` |
-  | `[:scriba, :source, :standby]` | the source, on each failed subscribe attempt (another subscriber holds the name) | `attempt`, `retry_in_ms` | `subscription`, `reason` |
+  | `[:scriba, :source, :standby]` | the source, on each failed subscribe attempt (`reason` is `:subscription_already_exists` when another subscriber holds the name) | `attempt`, `retry_in_ms` | `subscription`, `reason` |
   | `[:scriba, :source, :subscribed]` | the source, when it acquires the subscription | `attempts` | `subscription` |
   | `[:scriba, :source, :batch, :failed]` | the source's acknowledger (a batch failed to commit; nothing was acknowledged) | `count` | `subscription`, `reason` |
-  | `[:scriba, :projection, :lag]` | `Scriba.Projection.Coordinator`, on a timer (`:lag_interval`, default 5s; `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
+  | `[:scriba, :projection, :lag]` | the projection's watermark process, on a timer (`:lag_interval`, default 5s; `0` disables) | `lag_ms`, `watermark` | `projection`, `status` |
   | `[:scriba, :projection, :halted]` | the Pipeline or the Coordinator (the projection has stopped making progress; see below for the causes) | `system_time` | `projection`, `reason`, `failure` (a SQLSTATE label, or a description of the cause) |
   | `[:scriba, :projection, :batch, :held_back]` | the Pipeline (events not committed because one before them failed, or the projection is halted) | `count` | `projection`, `reason` (`:replay` or `:halted`) |
   | `[:scriba, :projection, :pipeline_process_lost]` | the Coordinator (a processor, the batcher or the batch processor died with no failure reported before; the pipeline is being restarted) | `system_time`, `restart_in_ms` | `projection`, `reason` (the exit reason) |
@@ -88,12 +88,14 @@ defmodule Scriba.Telemetry do
 
   ## Counting skips, and why it matters
 
-  Skipped events emit no `:event :start`/`:stop` pair — no handler ran, so
-  there is no latency to measure. They emit
-  `[:scriba, :projection, :event, :skipped]` instead, with `reason`:
+  A skipped event emits `[:scriba, :projection, :event, :skipped]`, with
+  `reason`:
 
     * `:dedup` — the source redelivered an event at or below this stream's
-      committed cursor. It was already applied.
+      committed cursor. It was already applied. Usually no handler ran, so
+      there is no `:event :start`/`:stop` pair. If the event was still being
+      committed when it came again, the handler did run and its result was
+      dropped before the commit.
     * `:handler` — the handler returned `:skip`. This projection does not
       care about this event.
 
@@ -123,9 +125,10 @@ defmodule Scriba.Telemetry do
 
   It stays silent until the projection has committed something. A projection
   with no watermark reporting `lag_ms: 0` would read as caught-up when it has
-  not started. It is also silent while the watermark cannot be read; the
-  Coordinator logs a warning when that starts and a line at `info` when it
-  ends.
+  not started. It is also silent while the watermark cannot be read; a warning
+  is logged when that starts and a line at `info` when it ends. A Coordinator
+  that does not answer within a second, for instance because it is stopping the
+  projection, costs one event.
 
   `watermark` in the same measurement is the contiguous global position
   (`Scriba.Watermark`), which is what makes the pair useful for rebuild

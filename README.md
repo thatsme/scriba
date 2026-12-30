@@ -68,10 +68,11 @@ What's deliberately out of scope:
   projections — see "Seeing a projection in LiveDashboard" below.
 - Throughput metrics of Scriba's own — Broadway's batch telemetry and the
   per-event `:stop` events already carry the rate.
-- Online rebuild / shadow targets / atomic swap (v0.4).
-- Sources other than Commanded; targets other than Ecto/Postgres
-  (v0.5).
-- Multi-target fan-out (v0.5).
+- Online rebuild / shadow targets / atomic swap. Planned, not built; until then
+  a rebuild is a procedure (`REBUILDING.md`). There will be no `rebuild` or
+  `swap!` function.
+- Sources other than Commanded; targets other than Ecto/Postgres.
+- Multi-target fan-out. Planned, not built.
 
 See [`SCRIBA_ARCHITECTURE.md`](SCRIBA_ARCHITECTURE.md) §2 for the full
 in-scope / out-of-scope split.
@@ -571,7 +572,8 @@ numeric overflow). Deterministic and specific to one event, so replaying
 it forever is pointless. The batch is re-applied one transaction per
 event: the offending event lands in `scriba_dead_letters` with
 `error_kind` `"commit:23505 (unique_violation)"` or similar, the rest
-commit, and the projection keeps moving.
+commit, and the projection keeps moving. A kind longer than 64 characters is
+shortened to a fixed value, and `error_message` begins with the whole one.
 
 **Structural** (undefined column or table, insufficient privilege, and
 anything Scriba cannot classify). Neither response is safe —
@@ -626,6 +628,11 @@ and is replaced by a producer that subscribes again from the last
 acknowledgement, at most once a second. The projection reports `:running`
 throughout, and the log carries a warning.
 
+While the event store cannot be subscribed to, the producer keeps trying: at
+once, then every second for half a minute, then about once a minute. The log
+says it once, and `[:scriba, :source, :standby]` fires at every attempt with the
+`:reason`.
+
 ### Source redelivers events the projection has already committed
 
 This happens after Pipeline restart — Commanded's subscription
@@ -633,7 +640,10 @@ resumes from its acked position, which may be behind Scriba's
 durably committed position. Source-side dedup at the Pipeline's
 `handle_message/3` (architecture §3.4) catches these: events whose
 position is at or below the committed cursor for their stream are
-returned as `:skip` without invoking the handler.
+returned as `:skip` without invoking the handler. That is an optimisation. The
+decision is the same check made again right before the commit, for an event that
+was still being committed when it came again. It does not cover a commit whose
+answer was lost, or one made by another node.
 
 `test/property_db/pd3_cursor_resume_test.exs` verifies this against real
 Postgres over 100 iterations: after a clean stop, a projection restarted
@@ -720,7 +730,7 @@ Both are `nil` when there is no watermark to report, and
 
 | `watermark_status` | Meaning |
 |---|---|
-| `:ok` | A watermark was read. |
+| `:ok` | A watermark was read. It may be behind; see below. |
 | `:none` | Nothing is recorded: the projection has not committed anything yet, or its source reports no watermark. |
 | `:unavailable` | The read failed. The rest of `info` is still accurate. |
 | `:not_tracked` | The projection has no repo to read a watermark from. |
@@ -728,7 +738,9 @@ Both are `nil` when there is no watermark to report, and
 The watermark is written outside the commit transaction and throttled to
 roughly one write a second while events are in flight, flushing immediately
 once the projection catches up. It can lag what was applied; it cannot run
-ahead of it. See `Scriba.Watermark` for why that direction is the safe one. Lag
+ahead of it. See `Scriba.Watermark` for why that direction is the safe one. A
+write that fails is not repeated, so after a database outage the number stays
+behind until the next event is acknowledged. Lag
 is not written: it is computed from the watermark each time it is read.
 
 ### Running on more than one node
@@ -750,7 +762,7 @@ source: {Scriba.Source.Commanded, application: MyApp, subscription_name: "orders
 ```
 
 ```
-[:scriba, :source, :standby]      # waiting; another subscriber holds the name
+[:scriba, :source, :standby]      # waiting; `reason` says for what
 [:scriba, :source, :subscribed]   # acquired it, including after a takeover
 ```
 
@@ -916,6 +928,10 @@ migration — `Scriba.Migrations.up(from: 1)`. Nothing else breaks.
 
 - `Scriba.Info` has a new field, `:watermark_status`, which says why there is
   no watermark.
+- A dead letter's `error_kind` longer than 64 characters is shortened. It used to
+  halt the projection.
+- `[:scriba, :source, :standby]` also fires when the event store cannot be
+  reached; its `:reason` says so.
 - There are two new telemetry events, `[:scriba, :projection, :batch,
   :held_back]` and `[:scriba, :projection, :pipeline_process_lost]`.
 - A projection can halt for three more reasons: `{:pipeline_process_lost,

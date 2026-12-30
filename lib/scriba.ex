@@ -178,7 +178,8 @@ defmodule Scriba do
   `:watermark` and `:lag_ms` say how far along the projection is and how far
   behind. Both can be `nil` for different reasons, and `:watermark_status`
   says which: `:ok | :none | :unavailable | :not_tracked`. `:unavailable`
-  means the read failed; the rest of the snapshot is still accurate.
+  means the read failed; the rest of the snapshot is still accurate. `:ok`
+  means that it succeeded, not that the number is current.
   """
   @spec info(module() | String.t()) :: {:ok, Info.t()} | {:error, :not_found}
   def info(module_or_name)
