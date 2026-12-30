@@ -1,0 +1,2 @@
+# Line endings in a checkout are the ones the repository stores, on Windows too.
+* text=auto eol=lf
