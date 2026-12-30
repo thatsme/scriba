@@ -671,7 +671,7 @@ defmodule Scriba.Projection.Pipeline do
               position: event.position,
               stream_id: event.stream_id,
               event_type: event.type,
-              error_kind: error_kind(error)
+              error_kind: Scriba.DeadLetter.kind(error)
             }
           )
         end)
@@ -959,7 +959,7 @@ defmodule Scriba.Projection.Pipeline do
         position: event.position,
         stream_id: event.stream_id,
         event_type: event.type,
-        error_kind: error_kind(error)
+        error_kind: Scriba.DeadLetter.kind(error)
       }
     )
   end
@@ -1066,23 +1066,4 @@ defmodule Scriba.Projection.Pipeline do
       true
     end
   end
-
-  # error_kind/1 — matches DeadLetter.normalize_error/1's kind output so
-  # telemetry metadata and dead-letter rows agree on the kind label.
-  defp error_kind({:error, _}), do: "error"
-
-  defp error_kind({:exception, exception, _}) when is_exception(exception),
-    do: exception.__struct__ |> Atom.to_string()
-
-  defp error_kind({:multi_key_collision, _keys}), do: "multi_key_collision"
-
-  # An integrity violation isolated by the per-event fallback. Labelled with
-  # the SQLSTATE so the dead-letter table says "23505 (unique_violation)"
-  # rather than something an operator has to go and decode.
-  defp error_kind({:commit_error, reason}), do: "commit:" <> Scriba.Failure.label(reason)
-
-  # Reached when a handler returned something outside §4.2's six shapes.
-  # Named rather than lumped into "unknown" so the dead-letter table
-  # distinguishes "my handler failed" from "my handler is wrong".
-  defp error_kind(_), do: "invalid_return"
 end

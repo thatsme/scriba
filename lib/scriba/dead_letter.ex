@@ -178,10 +178,17 @@ defmodule Scriba.DeadLetter do
     * `{:commit_error, reason}` — `kind = "commit:<SQLSTATE label>"`
     * `{:multi_key_collision, keys}` — `kind = "multi_key_collision"`
     * anything else — `kind = "invalid_return"`
+
+  A `kind` longer than 64 characters, which is what the column holds, is
+  shortened: its beginning, then `...`, then a hash of the whole. The same kind
+  is always shortened to the same value, and `message` then begins with the
+  whole kind. Telemetry and `stats/3` carry the shortened value too.
   """
   @spec build_row(projection(), Event.t(), term()) :: map()
   def build_row(%{name: name, version: version}, %Event{} = event, error) do
     err = normalize_error(error)
+    kind = fit(err.kind)
+    message = if kind == err.kind, do: err.message, else: "#{err.kind}\n\n#{err.message}"
 
     %{
       projection_name: name,
@@ -190,8 +197,8 @@ defmodule Scriba.DeadLetter do
       stream_id: event.stream_id,
       event_type: event.type,
       event_data: serialize_event_data(event.data),
-      error_kind: err.kind,
-      error_message: err.message,
+      error_kind: kind,
+      error_message: message,
       error_stacktrace: err.stacktrace,
       occurred_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)
     }
@@ -241,7 +248,31 @@ defmodule Scriba.DeadLetter do
     end)
   end
 
+  # What `build_row/3` stores as `:error_kind`, for telemetry.
+  @doc false
+  @spec kind(term()) :: String.t()
+  def kind(error), do: fit(normalize_error(error).kind)
+
   ## Internals
+
+  # The size of the `error_kind` column. A name that comes from the user's schema
+  # or code can be longer, and the insert would then fail and halt the projection
+  # over the one event it was meant to record.
+  @kind_size 64
+  @hash_size 8
+
+  # Counted in code points, as Postgres does.
+  defp fit(kind) do
+    codepoints = String.codepoints(kind)
+
+    if length(codepoints) <= @kind_size do
+      kind
+    else
+      hash = kind |> :erlang.md5() |> Base.encode16(case: :lower)
+      beginning = Enum.take(codepoints, @kind_size - @hash_size - 3)
+      Enum.join(beginning) <> "..." <> binary_part(hash, 0, @hash_size)
+    end
+  end
 
   defp normalize_error({:error, reason}) do
     %{kind: "error", message: inspect(reason), stacktrace: nil}
