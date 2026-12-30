@@ -275,7 +275,7 @@ defmodule Scriba.Projection.Pipeline do
 
   defp handle_event(event, msg, ctx) do
     handler_result =
-      if already_committed?(event, ctx) do
+      if already_committed?(event, ctx, repo: ctx.repo) do
         # Source-side dedup: the source has redelivered
         # an event whose position is at or below our committed cursor for
         # this stream. The handler effect has already been applied; we
@@ -283,13 +283,16 @@ defmodule Scriba.Projection.Pipeline do
         # handle_batch/4's stream_advances filter (below) keeps the cursor
         # where it is rather than regressing it.
         #
+        # This spares the handler its work, and decides nothing: a commit of
+        # the same event may be running. The decision is the same question,
+        # asked again in commit_live/2.
+        #
         # Not wrapped in :telemetry.span — no handler ran, so there is no
         # handler latency to report. A distinct :skipped event is emitted
         # instead: skip is the only outcome that leaves no trace anywhere
         # (no read-model row, no dead-letter row, no cursor anomaly), so
         # without counting it nobody — including an operator in production —
         # can close `N == rows + dead_letters + skipped`.
-        emit_skipped(ctx, event, :dedup)
         :skip
       else
         meta = %{
@@ -421,15 +424,22 @@ defmodule Scriba.Projection.Pipeline do
   # cross-restart dedup requires `:repo` to preload the cursor from
   # Postgres. The real-Postgres property tests will exercise that
   # path.
-  defp already_committed?(%Scriba.Event{} = event, ctx) do
+  #
+  # The only place that compares an event with the cursor. Used before the
+  # handler, and before the commit.
+  defp already_committed?(%Scriba.Event{} = event, ctx, cursor_opts) do
     case Scriba.Position.cache_get(
            ctx.projection.name,
            ctx.projection.version,
            event.stream_id,
-           repo: ctx.repo
+           cursor_opts
          ) do
-      {:ok, committed} -> event.position <= committed
-      :error -> false
+      {:ok, committed} when event.position <= committed ->
+        emit_skipped(ctx, event, :dedup)
+        true
+
+      _not_committed ->
+        false
     end
   end
 
@@ -490,22 +500,21 @@ defmodule Scriba.Projection.Pipeline do
     result
   end
 
-  # Whether an event has been committed is asked before its handler runs, and
-  # once more here. A producer whose subscription died can be replaced while a
-  # commit is still running, and its replacement sends the same events again:
-  # they are handled before that commit ends, and would be applied a second time
-  # by this one. Batches run one at a time, so by now it has ended.
+  # The decision whether an event has been committed. The same question before the
+  # handler is an optimisation. A producer whose subscription died can be
+  # replaced while a commit is still running, and its replacement sends the same
+  # events again: they are handled before that commit ends, and would be applied
+  # a second time by this one. Batches run one at a time, so by now it has ended,
+  # and its cursors are in the cache.
   #
-  # The cache is enough, because that commit ran on this node.
+  # Exact for the commits of this node whose outcome is known. A commit whose
+  # answer was lost, and one of another node, are not in the cache.
   defp skip_committed(%Message{data: %{handler_result: :skip}} = message, _ctx), do: message
 
   defp skip_committed(%Message{data: %{event: event} = data} = message, ctx) do
-    if already_committed?(event, %{ctx | repo: nil}) do
-      emit_skipped(ctx, event, :dedup)
-      Message.put_data(message, %{data | handler_result: :skip})
-    else
-      message
-    end
+    if already_committed?(event, ctx, []),
+      do: Message.put_data(message, %{data | handler_result: :skip}),
+      else: message
   end
 
   # Broadway catches whatever handle_message/3 or handle_batch/4 raises, throws
@@ -980,8 +989,8 @@ defmodule Scriba.Projection.Pipeline do
   #
   # Asking the target rather than whitelisting §4.2 here is deliberate. The
   # six shapes are Scriba.Target.Ecto's vocabulary, not the engine's —
-  # Scriba.Target.Test accepts any non-:skip result, and v0.5 targets will
-  # define their own. A whitelist in the Pipeline would foreclose that.
+  # Scriba.Target.Test accepts any non-:skip result, and another target would
+  # define its own. A whitelist in the Pipeline would foreclose that.
   #
   # Why this check exists at all: without it a malformed return reaches
   # apply_batch/6 and fails the whole batch there, with an error nobody
